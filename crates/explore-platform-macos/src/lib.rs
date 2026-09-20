@@ -20,8 +20,9 @@ use std::sync::Arc;
 use explore_core::dnd::DropEffects;
 use explore_core::entry::FileEntry;
 use explore_platform::{
-    AppInfo, DragEndCallback, FontFile, HasWindowHandle, IconImage, IconSpec, Places, Platform,
-    PlatformError, PointerState, Properties, QuickLookHandle, Result, TrashResult, WatchHandle,
+    AppInfo, CommandDone, CommandSpec, DragEndCallback, FontFile, HasWindowHandle, IconImage,
+    IconSpec, Places, Platform, PlatformError, PointerState, Properties, QuickLookHandle, Result,
+    TrashResult, WatchHandle,
 };
 
 #[derive(Debug, Default)]
@@ -111,6 +112,10 @@ impl Platform for MacPlatform {
 
     fn open_terminal(&self, dir: &Path) -> Result<()> {
         system::open_terminal(dir)
+    }
+
+    fn run_command(&self, spec: CommandSpec, done: CommandDone) {
+        system::run_command(spec, done);
     }
 
     fn quick_look(&self, paths: &[PathBuf]) -> Result<QuickLookHandle> {

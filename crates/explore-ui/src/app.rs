@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Layout, RichText, Sense, Stroke, pos2, vec2};
+use explore_core::context_menu::{ContextMenuFile, ExtraItem};
 use explore_core::listing::{SortKey, SortSpec};
 use explore_core::nav::{expand_tilde, format_size};
 use explore_core::settings::{Settings, ViewMode};
@@ -14,6 +15,7 @@ use crate::Repaint;
 use crate::actions::Actions;
 use crate::address::{AddressAction, AddressBar, AddressCtx};
 use crate::browser::Browser;
+use crate::commands::CommandRunner;
 use crate::details::{
     self, ContextRequest, DetailsInput, DetailsOutput, RenameEdit, RenameOutcome,
 };
@@ -62,6 +64,11 @@ pub struct ExploreApp {
     tree: NavTree,
     address: AddressBar,
     menu: Option<MenuState>,
+    /// A menu waiting for the next frame, because another one was open (see `replace_menu`).
+    next_menu: Option<MenuState>,
+    /// The user's own right-click entries (`context-menu.json`), and what runs them.
+    context_menu: ContextMenuFile,
+    commands: CommandRunner,
     properties: Vec<PropertiesWindow>,
     quick_look: Option<QuickLookHandle>,
     preview: PreviewPane,
@@ -124,8 +131,20 @@ impl ExploreApp {
         start: Option<PathBuf>,
         settings: Settings,
     ) -> Self {
-        let path = platform.config_dir().join("settings.json");
-        Self::build(platform, ctx, start, settings, Some(path))
+        let dir = platform.config_dir();
+        let (context_menu, warning) = ContextMenuFile::load(dir.join("context-menu.json"));
+        let mut app = Self::build(
+            platform,
+            ctx,
+            start,
+            settings,
+            Some(dir.join("settings.json")),
+        );
+        app.context_menu = context_menu;
+        if let Some(warning) = warning {
+            app.actions.fail(warning);
+        }
+        app
     }
 
     fn build(
@@ -213,6 +232,9 @@ impl ExploreApp {
             tree: NavTree::default(),
             address: AddressBar::default(),
             menu: None,
+            next_menu: None,
+            context_menu: ContextMenuFile::default(),
+            commands: CommandRunner::new(platform.clone(), repaint.clone()),
             properties: Vec::new(),
             quick_look: None,
             preview: PreviewPane::default(),
@@ -291,11 +313,23 @@ impl ExploreApp {
     // ----- per-frame housekeeping ---------------------------------------------------
 
     fn sync(&mut self, ctx: &egui::Context) {
+        // A menu that replaced an open one (see `replace_menu`): the old one has been gone for
+        // a whole frame, so this one starts fresh.
+        if let Some(next) = self.next_menu.take() {
+            menu::start(ctx);
+            self.menu = Some(next);
+        }
         self.icons.begin_frame();
         self.thumbs.begin_frame();
         self.actions.begin_frame();
         let listing_changed = self.browser.poll();
+        if let Some(notice) = self.browser.take_reveal_notice() {
+            self.actions.say(notice);
+        }
         self.actions.poll(&mut self.browser);
+        for failure in self.commands.poll() {
+            self.actions.fail(failure);
+        }
         self.subdirs.poll();
 
         if let Some(query) = self.search.due(ctx, Instant::now()) {
@@ -365,6 +399,7 @@ impl ExploreApp {
         self.active = index;
         self.synced_dir = PathBuf::new(); // makes the next sync refresh the title and tree
         self.menu = None;
+        self.next_menu = None;
     }
 
     fn close_tab(&mut self, ctx: &egui::Context, index: usize) {
@@ -443,6 +478,12 @@ impl ExploreApp {
         }
         if k.find {
             self.search.focus = true;
+        }
+        if k.terminal {
+            let r = self.platform.open_terminal(self.browser.dir());
+            if let Err(e) = r {
+                self.actions.fail(e.to_string());
+            }
         }
         if let Some(view) = k.set_view {
             self.view = view;
@@ -666,6 +707,10 @@ impl ExploreApp {
     // ----- context menu -------------------------------------------------------------
 
     fn open_menu(&mut self, ctx: &egui::Context, req: ContextRequest) {
+        // Pick up edits to the user's own entries without needing a restart.
+        if let Some(warning) = self.context_menu.refresh() {
+            self.actions.fail(warning);
+        }
         let target = match req.row {
             Some(i) => {
                 let selected = self
@@ -690,12 +735,31 @@ impl ExploreApp {
         };
         let folder = matches!(self.browser.selected_entries().as_slice(), [e] if e.is_folder())
             && target == Target::Items;
-        self.menu = Some(menu::open(ctx, req.pos, target, paths, folder));
+        self.replace_menu(ctx, MenuState::new(req.pos, target, paths, folder));
     }
 
     /// Right-click on a folder in the sidebar.
     fn open_sidebar_menu(&mut self, ctx: &egui::Context, path: PathBuf, pos: egui::Pos2) {
-        self.menu = Some(menu::open(ctx, pos, Target::Sidebar, vec![path], true));
+        self.replace_menu(ctx, MenuState::new(pos, Target::Sidebar, vec![path], true));
+    }
+
+    /// Right-click on the address bar: always reachable, however full the folder is.
+    fn open_address_menu(&mut self, ctx: &egui::Context, path: PathBuf, pos: egui::Pos2) {
+        self.replace_menu(ctx, MenuState::new(pos, Target::Address, vec![path], true));
+    }
+
+    /// Show `new`. If a menu is already open, close it now and open `new` on the next frame:
+    /// egui closes any popup that was open the frame before when a click arrives, so opening
+    /// the new menu in the same frame as the right-click would close it again at once.
+    fn replace_menu(&mut self, ctx: &egui::Context, new: MenuState) {
+        if self.menu.take().is_some() {
+            menu::close(ctx);
+            self.next_menu = Some(new);
+            ctx.request_repaint();
+        } else {
+            menu::start(ctx);
+            self.menu = Some(new);
+        }
     }
 
     fn show_menu(&mut self, ctx: &egui::Context) {
@@ -715,10 +779,15 @@ impl ExploreApp {
             .filter(|_| target == Target::Sidebar)
             .and_then(|p| self.places.favorites.iter().position(|f| &f.path == p))
             .map(|i| (i, self.places.favorites.len()));
+        let extras: &[ExtraItem] = match paths.as_slice() {
+            [one] if target == Target::Items => self.context_menu.menu().items_for(one, folder),
+            _ => &[],
+        };
         let input = MenuInput {
             folder,
             favorite,
             pin,
+            extras,
             can_paste: self.actions.can_paste(),
             items: &paths,
         };
@@ -742,7 +811,7 @@ impl ExploreApp {
         let subject: Option<PathBuf> = match (target, paths.as_slice()) {
             (Target::Items, [one]) => Some(one.clone()),
             (Target::Background, _) => Some(self.browser.dir().to_path_buf()),
-            (Target::Sidebar, [one]) => Some(one.clone()),
+            (Target::Sidebar | Target::Address, [one]) => Some(one.clone()),
             _ => None,
         };
         let fail = |this: &mut Self, r: Result<(), explore_platform::PlatformError>| {
@@ -752,12 +821,17 @@ impl ExploreApp {
         };
         match action {
             MenuAction::Open => match (target, subject.clone()) {
-                (Target::Sidebar, Some(dir)) => self.browser.navigate(dir),
+                (Target::Sidebar | Target::Address, Some(dir)) => self.browser.navigate(dir),
                 _ => self.browser.open_paths(&paths),
             },
             MenuAction::OpenInNewTab => {
                 if let Some(dir) = subject {
                     self.new_tab(dir);
+                }
+            }
+            MenuAction::OpenExtra(item) => {
+                if let Some(path) = subject {
+                    self.commands.run(&item, &path);
                 }
             }
             MenuAction::OpenWith(app) => {
@@ -891,8 +965,11 @@ impl ExploreApp {
             match action {
                 Some(AddressAction::Go(path)) => self.browser.navigate(path),
                 Some(AddressAction::Submit(text)) => {
-                    self.browser
-                        .navigate(expand_tilde(&text, &self.places.home));
+                    // A typed path may be a folder or a file (which is revealed in its folder).
+                    self.browser.go_to(expand_tilde(&text, &self.places.home));
+                }
+                Some(AddressAction::Menu { path, pos }) => {
+                    self.open_address_menu(&ui.ctx().clone(), path, pos)
                 }
                 None => {}
             }
@@ -1323,6 +1400,8 @@ mod tests {
 
     use super::*;
     use crate::testing::FakePlatform;
+    use explore_core::context_menu::ContextMenu;
+    use explore_platform::CommandSpec;
 
     fn app() -> (ExploreApp, egui::Context) {
         let ctx = egui::Context::default();
@@ -3093,6 +3172,451 @@ mod tests {
         assert_eq!(app.tabs.len(), 2);
     }
 
+    fn address_bar_rect(ctx: &egui::Context) -> egui::Rect {
+        ctx.read_response(egui::Id::new(crate::address::BAR_ID))
+            .expect("the address bar was drawn")
+            .rect
+    }
+
+    #[test]
+    fn right_clicking_the_empty_address_bar_offers_terminal_for_the_current_folder() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        frames(&mut app, &ctx, 3);
+        let bar = address_bar_rect(&ctx);
+        // The far right of the bar is past the last crumb.
+        secondary_click(&mut app, &ctx, pos2(bar.right() - 6.0, bar.center().y));
+        frames(&mut app, &ctx, 2);
+        let menu = app.menu.as_ref().expect("the address menu opened");
+        assert_eq!(menu.target(), Target::Address);
+        assert_eq!(menu.paths(), [dir.path().to_path_buf()]);
+        assert!(!app.address.is_editing(), "a right-click isn't a click");
+
+        let (paths, target) = (menu.paths().to_vec(), menu.target());
+        app.run_menu_action(&ctx, MenuAction::Terminal, target, paths);
+        assert_eq!(
+            *platform.terminals.lock().unwrap(),
+            [dir.path().to_path_buf()]
+        );
+    }
+
+    #[test]
+    fn right_clicking_a_crumb_acts_on_that_folder_not_the_current_one() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        frames(&mut app, &ctx, 3);
+        let bar = address_bar_rect(&ctx);
+        let first = explore_core::nav::breadcrumbs(dir.path())[0].path.clone();
+        assert_ne!(first, dir.path(), "the test folder is below the root");
+        secondary_click(&mut app, &ctx, pos2(bar.left() + 12.0, bar.center().y));
+        frames(&mut app, &ctx, 2);
+        let menu = app.menu.as_ref().expect("the address menu opened");
+        assert_eq!(menu.paths(), std::slice::from_ref(&first));
+
+        let (paths, target) = (menu.paths().to_vec(), menu.target());
+        app.run_menu_action(&ctx, MenuAction::Terminal, target, paths.clone());
+        assert_eq!(platform.terminals.lock().unwrap().last(), Some(&first));
+        app.run_menu_action(&ctx, MenuAction::Open, target, paths);
+        settle(&mut app, &ctx);
+        assert_eq!(app.browser.dir(), first, "Open goes to the crumb's folder");
+    }
+
+    #[test]
+    fn the_terminal_shortcut_opens_the_current_folder_without_a_new_tab() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        // Even with a file selected: this is the folder, not the selection.
+        app.browser.click(row_of(&app, "d"), false, false);
+        let mods = CMD | Modifiers::ALT;
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![key(Key::T, mods)],
+                modifiers: mods,
+                ..RawInput::default()
+            },
+        );
+        assert_eq!(
+            *platform.terminals.lock().unwrap(),
+            [dir.path().to_path_buf()]
+        );
+        assert_eq!(app.tabs.len(), 1, "⌘⌥T is not ⌘T");
+    }
+
+    // ----- user-defined "Extra" entries -----------------------------------------
+
+    const EXTRAS_JSON: &str = r#"{
+        "extensions": {
+            "TXT": [
+                {"name": "Edit in Zed", "command": "zed", "args": ["-n", "{path}"]},
+                {"name": "Word count", "command": "wc"}
+            ]
+        },
+        "folders": [{"name": "Open in VS Code", "command": "code"}]
+    }"#;
+
+    fn with_extras(app: &mut ExploreApp, json: &str) {
+        let (menu, problems) = ContextMenu::parse(json);
+        assert!(problems.is_empty(), "{problems:?}");
+        app.context_menu = ContextMenuFile::in_memory(menu);
+    }
+
+    /// Right-click the row named `name` and return the menu's labels, top to bottom.
+    fn menu_labels_for(app: &mut ExploreApp, ctx: &egui::Context, name: &str) -> Vec<String> {
+        let row = row_of(app, name);
+        app.open_menu(
+            ctx,
+            ContextRequest {
+                row: Some(row),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        frame(app, ctx);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
+            ..RawInput::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+        let menu = ctx
+            .memory(|m| m.area_rect(egui::Id::new("context-menu")))
+            .expect("the menu is showing");
+        let mut inside: Vec<_> = painted_text(&out)
+            .into_iter()
+            .filter(|(_, at)| menu.contains(*at))
+            .collect();
+        inside.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        inside.into_iter().map(|(text, _)| text).collect()
+    }
+
+    fn position_of(labels: &[String], label: &str) -> usize {
+        labels
+            .iter()
+            .position(|l| l == label)
+            .unwrap_or_else(|| panic!("{label:?} is not in {labels:?}"))
+    }
+
+    #[test]
+    fn extra_sits_below_open_with_for_an_extension_that_has_entries() {
+        let (mut app, ctx, _dir) = app_on_files();
+        with_extras(&mut app, EXTRAS_JSON);
+        let labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        let (with, extra, cut) = (
+            position_of(&labels, "Open with"),
+            position_of(&labels, "Extra"),
+            position_of(&labels, "Cut"),
+        );
+        assert!(
+            position_of(&labels, "Open") < with && with < extra && extra < cut,
+            "Open, Open with, Extra, then the edit entries: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn extra_is_left_out_when_nothing_is_configured_for_the_item() {
+        let (mut app, ctx, _dir) = app_on_files();
+        // Entries exist, but only for other extensions and no folders.
+        with_extras(
+            &mut app,
+            r#"{"extensions": {"png": [{"name": "Edit", "command": "x"}]}}"#,
+        );
+        for name in ["a.txt", "d"] {
+            let labels = menu_labels_for(&mut app, &ctx, name);
+            assert!(!labels.contains(&"Extra".into()), "{name}: {labels:?}");
+            assert!(
+                labels.contains(&"Cut".into()),
+                "the menu itself still draws"
+            );
+        }
+        // And with no configuration at all.
+        app.context_menu = ContextMenuFile::default();
+        let labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        assert!(!labels.contains(&"Extra".into()), "{labels:?}");
+    }
+
+    #[test]
+    fn folders_get_their_own_entries_and_files_do_not() {
+        let (mut app, ctx, _dir) = app_on_files();
+        with_extras(&mut app, EXTRAS_JSON);
+        let labels = menu_labels_for(&mut app, &ctx, "d");
+        assert!(
+            position_of(&labels, "Open in new tab") < position_of(&labels, "Extra"),
+            "{labels:?}"
+        );
+
+        with_extras(
+            &mut app,
+            r#"{"folders": [{"name": "Open in VS Code", "command": "code"}]}"#,
+        );
+        let labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        assert!(
+            !labels.contains(&"Extra".into()),
+            "a file never gets the folder entries: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn extra_is_not_offered_for_a_multiple_selection() {
+        let (mut app, ctx, _dir) = app_on_files();
+        with_extras(&mut app, EXTRAS_JSON);
+        app.browser.click(row_of(&app, "a.txt"), false, false);
+        app.browser.click(row_of(&app, "b.txt"), false, true);
+        let labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        assert!(
+            !labels.contains(&"Extra".into()),
+            "which file would it run on? {labels:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_an_extra_entry_runs_its_command_on_that_file() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        with_extras(&mut app, EXTRAS_JSON);
+        let labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        assert!(labels.contains(&"Extra".into()), "{labels:?}");
+        let first = first_menu_entry(&mut app, &ctx);
+        let style = ctx.global_style();
+        let pitch = style.spacing.interact_size.y + style.spacing.item_spacing.y;
+        // The rows are Open, Open with, Extra: the trigger is the third, before any
+        // separator.
+        let trigger = first + vec2(0.0, 2.0 * pitch);
+
+        // Hovering the trigger opens its submenu; find an entry by where it was painted.
+        pointer_at(&mut app, &ctx, trigger);
+        frames_over(&mut app, &ctx, 0.6);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
+            ..RawInput::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+        let (_, at) = painted_text(&out)
+            .into_iter()
+            .find(|(t, _)| t == "Word count")
+            .expect("the submenu lists the configured entries");
+        click_at(&mut app, &ctx, at + vec2(10.0, 6.0));
+
+        let a = dir.path().join("a.txt");
+        assert_eq!(
+            *platform.commands.lock().unwrap(),
+            [CommandSpec {
+                program: "wc".into(),
+                args: vec![a.display().to_string()],
+                cwd: dir.path().to_path_buf(),
+            }]
+        );
+    }
+
+    #[test]
+    fn extra_commands_get_the_path_and_the_folder_they_belong_in() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let zed = ExtraItem {
+            name: "Edit in Zed".into(),
+            command: "zed".into(),
+            args: vec!["-n".into(), "{path}".into()],
+        };
+        let a = dir.path().join("a.txt");
+        app.run_menu_action(
+            &ctx,
+            MenuAction::OpenExtra(zed.clone()),
+            Target::Items,
+            vec![a.clone()],
+        );
+        // A folder runs inside itself, not in its parent.
+        let d = dir.path().join("d");
+        app.run_menu_action(
+            &ctx,
+            MenuAction::OpenExtra(zed),
+            Target::Items,
+            vec![d.clone()],
+        );
+        assert_eq!(
+            *platform.commands.lock().unwrap(),
+            [
+                CommandSpec {
+                    program: "zed".into(),
+                    args: vec!["-n".into(), a.display().to_string()],
+                    cwd: dir.path().to_path_buf(),
+                },
+                CommandSpec {
+                    program: "zed".into(),
+                    args: vec!["-n".into(), d.display().to_string()],
+                    cwd: d,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failing_extra_command_is_reported_in_the_status_bar() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        *platform.command_error.lock().unwrap() = Some("command not found: zed".into());
+        let item = ExtraItem {
+            name: "Edit in Zed".into(),
+            command: "zed".into(),
+            args: vec![],
+        };
+        app.run_menu_action(
+            &ctx,
+            MenuAction::OpenExtra(item),
+            Target::Items,
+            vec![dir.path().join("a.txt")],
+        );
+        frame(&mut app, &ctx);
+        let notice = app.actions.notice().expect("the failure is reported");
+        assert!(notice.is_error);
+        assert!(
+            notice.text.contains("Edit in Zed") && notice.text.contains("command not found: zed"),
+            "{}",
+            notice.text
+        );
+    }
+
+    #[test]
+    fn edits_to_the_file_show_up_on_the_next_right_click_and_mistakes_are_reported() {
+        let (mut app, ctx, _dir) = app_on_files();
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path().join("context-menu.json");
+        let (file, warning) = ContextMenuFile::load(path.clone());
+        assert_eq!(warning, None, "no file yet is normal");
+        app.context_menu = file;
+        let labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        assert!(!labels.contains(&"Extra".into()));
+
+        std::fs::write(&path, EXTRAS_JSON).unwrap();
+        let labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        assert!(
+            labels.contains(&"Extra".into()),
+            "no restart needed: {labels:?}"
+        );
+        assert!(app.actions.notice().is_none_or(|n| !n.is_error));
+
+        std::fs::write(&path, "{ this is not json").unwrap();
+        let _ = menu_labels_for(&mut app, &ctx, "a.txt");
+        let notice = app.actions.notice().expect("the mistake is reported");
+        assert!(notice.is_error && notice.text.contains("context-menu.json"));
+    }
+
+    /// Where the text `label` was painted in the next frame.
+    fn text_pos(app: &mut ExploreApp, ctx: &egui::Context, label: &str) -> egui::Pos2 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
+            ..RawInput::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+        painted_text(&out)
+            .into_iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label:?} was not painted"))
+            .1
+    }
+
+    #[test]
+    fn right_clicking_another_row_moves_the_open_menu_there() {
+        let (mut app, ctx, dir) = app_on_files();
+        frames(&mut app, &ctx, 2);
+        let a = text_pos(&mut app, &ctx, "a.txt");
+        let b = text_pos(&mut app, &ctx, "b.txt");
+
+        secondary_click(&mut app, &ctx, a + vec2(10.0, 6.0));
+        frames(&mut app, &ctx, 2);
+        let first = app.menu.as_ref().expect("the first menu opened");
+        assert_eq!(first.paths(), [dir.path().join("a.txt")]);
+
+        // Left of the open menu, so this is a right-click on the list, not on the menu.
+        let elsewhere = pos2(a.x - 15.0, b.y + 6.0);
+        secondary_click(&mut app, &ctx, elsewhere);
+        frames(&mut app, &ctx, 2);
+        let second = app
+            .menu
+            .as_ref()
+            .expect("right-clicking another row shows its menu");
+        assert_eq!(second.paths(), [dir.path().join("b.txt")]);
+        assert!(egui::Popup::is_id_open(&ctx, egui::Id::new("context-menu")));
+        let menu = ctx
+            .memory(|m| m.area_rect(egui::Id::new("context-menu")))
+            .unwrap();
+        assert!(
+            (menu.min - elsewhere).abs().max_elem() < 1.0,
+            "the new menu opens where the click was, not at {:?}",
+            menu.min
+        );
+    }
+
+    /// Every piece of text painted in the next frame.
+    fn all_text(app: &mut ExploreApp, ctx: &egui::Context) -> Vec<String> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
+            ..RawInput::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+        painted_text(&out).into_iter().map(|(t, _)| t).collect()
+    }
+
+    #[test]
+    fn a_replacement_menu_starts_without_the_old_ones_open_submenu() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 2);
+        let a = text_pos(&mut app, &ctx, "a.txt");
+        let b = text_pos(&mut app, &ctx, "b.txt");
+        secondary_click(&mut app, &ctx, a + vec2(10.0, 6.0));
+        let first = first_menu_entry(&mut app, &ctx);
+        let style = ctx.global_style();
+        let pitch = style.spacing.interact_size.y + style.spacing.item_spacing.y;
+        pointer_at(&mut app, &ctx, first + vec2(0.0, pitch)); // "Open with"
+        frames_over(&mut app, &ctx, 0.6);
+        assert!(
+            all_text(&mut app, &ctx)
+                .iter()
+                .any(|t| t.starts_with("TextEdit")),
+            "the first menu's Open with submenu is showing"
+        );
+
+        secondary_click(&mut app, &ctx, pos2(a.x - 15.0, b.y + 6.0));
+        frames(&mut app, &ctx, 3);
+        assert!(app.menu.is_some(), "the second menu is showing");
+        assert!(
+            !all_text(&mut app, &ctx)
+                .iter()
+                .any(|t| t.starts_with("TextEdit")),
+            "the new menu must not inherit the old one's open submenu"
+        );
+    }
+
+    #[test]
+    fn right_clicking_the_empty_list_while_a_menu_is_open_shows_the_folder_menu() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 2);
+        let a = text_pos(&mut app, &ctx, "a.txt");
+        secondary_click(&mut app, &ctx, a + vec2(10.0, 6.0));
+        frames(&mut app, &ctx, 2);
+        assert_eq!(
+            app.menu.as_ref().map(MenuState::target),
+            Some(Target::Items)
+        );
+
+        secondary_click(&mut app, &ctx, pos2(900.0, 600.0));
+        frames(&mut app, &ctx, 3);
+        assert_eq!(
+            app.menu.as_ref().map(MenuState::target),
+            Some(Target::Background),
+            "the empty-space menu replaces the item menu"
+        );
+    }
+
+    #[test]
+    fn a_left_click_elsewhere_still_just_closes_the_menu() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 2);
+        let a = text_pos(&mut app, &ctx, "a.txt");
+        secondary_click(&mut app, &ctx, a + vec2(10.0, 6.0));
+        frames(&mut app, &ctx, 2);
+        assert!(app.menu.is_some());
+        click_at(&mut app, &ctx, pos2(900.0, 600.0));
+        frames(&mut app, &ctx, 3);
+        assert!(app.menu.is_none());
+        assert!(!egui::Popup::is_id_open(
+            &ctx,
+            egui::Id::new("context-menu")
+        ));
+    }
+
     #[test]
     fn built_in_favorites_can_be_removed_and_added_back_like_any_other() {
         let (mut app, ctx, _dir) = app_on_files();
@@ -3774,6 +4298,310 @@ mod tests {
         assert!(
             titles.is_empty(),
             "the title was set to {titles:?}; it should stay \"Explore\""
+        );
+    }
+
+    // ----- typing a file path in the address bar ------------------------------------
+
+    /// Run frames for `seconds` of simulated time (60 fps), so animations such as egui's smooth
+    /// scrolling can finish; back-to-back frames with no time between them barely move them.
+    fn frames_over(app: &mut ExploreApp, ctx: &egui::Context, seconds: f64) {
+        let start = ctx.input(|i| i.time);
+        let mut t = start;
+        while t < start + seconds {
+            t += 1.0 / 60.0;
+            let input = RawInput {
+                time: Some(t),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(1100.0, 700.0),
+                )),
+                ..RawInput::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+        }
+    }
+
+    /// Type `text` into the address bar and press Enter.
+    fn submit_address(app: &mut ExploreApp, ctx: &egui::Context, text: &str) {
+        let here = app.browser.dir().to_path_buf();
+        app.address.start_editing(&here);
+        frames(app, ctx, 3);
+        app.address.set_text(text);
+        frame_with(
+            app,
+            ctx,
+            RawInput {
+                events: vec![key(Key::Enter, Modifiers::NONE)],
+                ..RawInput::default()
+            },
+        );
+        settle(app, ctx);
+        frames(app, ctx, 3);
+    }
+
+    #[test]
+    fn typing_a_file_path_opens_its_folder_and_selects_the_file() {
+        let (mut app, ctx, dir) = app_on_files();
+        std::fs::write(dir.path().join("d/inner.txt"), "").unwrap();
+        let target = dir.path().join("d/inner.txt");
+        submit_address(&mut app, &ctx, target.to_str().unwrap());
+        assert_eq!(app.browser.dir(), dir.path().join("d"));
+        assert_eq!(app.browser.selected_paths(), [target]);
+        assert!(app.browser.error().is_none());
+        assert!(!app.address.is_editing(), "the bar leaves edit mode");
+    }
+
+    #[test]
+    fn typing_a_folder_path_still_just_goes_there() {
+        let (mut app, ctx, dir) = app_on_files();
+        submit_address(&mut app, &ctx, dir.path().join("d").to_str().unwrap());
+        assert_eq!(app.browser.dir(), dir.path().join("d"));
+        assert_eq!(app.browser.selection_len(), 0);
+    }
+
+    #[test]
+    fn typing_a_missing_path_shows_the_not_found_message() {
+        let (mut app, ctx, dir) = app_on_files();
+        submit_address(
+            &mut app,
+            &ctx,
+            dir.path().join("ghost.txt").to_str().unwrap(),
+        );
+        assert!(app.browser.error().unwrap().contains("ghost.txt"));
+    }
+
+    #[test]
+    fn typing_a_hidden_files_path_reveals_it_and_says_so() {
+        let (mut app, ctx, dir) = app_on_files();
+        std::fs::write(dir.path().join("d/.secret"), "").unwrap();
+        let target = dir.path().join("d/.secret");
+        submit_address(&mut app, &ctx, target.to_str().unwrap());
+        assert!(app.browser.show_hidden());
+        assert_eq!(app.browser.selected_paths(), [target]);
+        assert!(app.actions.notice().unwrap().text.contains("hidden"));
+    }
+
+    #[test]
+    fn a_file_far_down_a_long_folder_is_scrolled_into_view() {
+        for view in [ViewMode::Details, ViewMode::Icons] {
+            let (mut app, ctx, dir) = app_on_a_long_folder();
+            app.view = view;
+            app.browser.navigate(dir.path().join("d")); // start somewhere else
+            settle(&mut app, &ctx);
+            frames(&mut app, &ctx, 3);
+            let target = dir.path().join("f250.txt");
+            submit_address(&mut app, &ctx, target.to_str().unwrap());
+            frames_over(&mut app, &ctx, 2.0); // let the smooth scroll finish
+            assert_eq!(app.browser.dir(), dir.path());
+            assert_eq!(app.browser.selected_paths(), [target]);
+            assert!(
+                app.browser.scroll_fraction() > 0.6,
+                "f250 is near the end of 300 files, but the list is only {:.0}% down ({view:?})",
+                app.browser.scroll_fraction() * 100.0
+            );
+        }
+    }
+
+    /// Move the pointer to `pos`, let hover animations finish, and return the filled
+    /// rectangles of a final frame.
+    fn fills_with_pointer_at(
+        app: &mut ExploreApp,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+    ) -> Vec<egui::Rect> {
+        pointer_at(app, ctx, pos);
+        frames_over(app, ctx, 0.6);
+        let input = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(1100.0, 700.0),
+            )),
+            ..RawInput::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+        filled_rects(&out).into_iter().map(|(r, _)| r).collect()
+    }
+
+    /// Fills that are a menu row: a strip inside the menu, not the menu's own background.
+    fn row_fills(rects: &[egui::Rect], menu: egui::Rect) -> Vec<egui::Rect> {
+        rects
+            .iter()
+            .copied()
+            .filter(|r| menu.contains_rect(*r) && r.height() < 40.0 && r.width() > 40.0)
+            .collect()
+    }
+
+    #[test]
+    fn only_the_hovered_menu_row_has_a_background_and_open_with_is_no_exception() {
+        let (mut app, ctx, _dir) = app_on_files();
+        let a = row_of(&app, "a.txt");
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: Some(a),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        let first = first_menu_entry(&mut app, &ctx); // the "Open" row
+        let menu = ctx
+            .memory(|m| m.area_rect(egui::Id::new("context-menu")))
+            .unwrap();
+        let style = ctx.global_style();
+        let pitch = style.spacing.interact_size.y + style.spacing.item_spacing.y;
+        let open_with = first + vec2(0.0, pitch);
+        let cut = first + vec2(0.0, 2.5 * pitch); // after "Open with" and a separator
+        let away = pos2(5.0, 5.0);
+
+        let idle = row_fills(&fills_with_pointer_at(&mut app, &ctx, away), menu);
+        assert!(
+            idle.is_empty(),
+            "no row is highlighted with the pointer away, but got {idle:?}"
+        );
+
+        let on_open_with = row_fills(&fills_with_pointer_at(&mut app, &ctx, open_with), menu);
+        assert_eq!(
+            on_open_with.len(),
+            1,
+            "hovering Open with highlights just that row: {on_open_with:?}"
+        );
+        assert!(on_open_with[0].contains(open_with));
+
+        let on_cut = row_fills(&fills_with_pointer_at(&mut app, &ctx, cut), menu);
+        assert_eq!(
+            on_cut.len(),
+            1,
+            "with the pointer on Cut only Cut is highlighted, not Open with: {on_cut:?}"
+        );
+        assert!(on_cut[0].contains(cut));
+
+        let idle_again = row_fills(&fills_with_pointer_at(&mut app, &ctx, away), menu);
+        assert!(
+            idle_again.is_empty(),
+            "Open with must not stay highlighted afterwards: {idle_again:?}"
+        );
+    }
+
+    #[test]
+    fn the_open_with_submenu_entries_have_no_resting_background_either() {
+        let (mut app, ctx, _dir) = app_on_files();
+        let a = row_of(&app, "a.txt");
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: Some(a),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        let first = first_menu_entry(&mut app, &ctx);
+        let menu = ctx
+            .memory(|m| m.area_rect(egui::Id::new("context-menu")))
+            .unwrap();
+        let style = ctx.global_style();
+        let pitch = style.spacing.interact_size.y + style.spacing.item_spacing.y;
+
+        // Hover "Open with": its submenu opens to the right. The pointer stays on the trigger,
+        // so none of the submenu's entries is hovered.
+        let trigger = first + vec2(0.0, pitch);
+        let all = fills_with_pointer_at(&mut app, &ctx, trigger);
+        // The submenu's own panel: a tall fill just right of the menu, level with the trigger.
+        let panel = all
+            .iter()
+            .copied()
+            .find(|r| {
+                r.left() >= menu.right() - 4.0
+                    && r.height() >= 40.0
+                    && (r.top() - trigger.y).abs() < 30.0
+            })
+            .expect("the submenu opened (its own panel is painted)");
+        let entry_fills = row_fills(&all, panel);
+        assert!(
+            entry_fills.is_empty(),
+            "submenu entries must not have a resting background: {entry_fills:?}"
+        );
+    }
+
+    /// Where each piece of text was painted this frame: `(text, top-left)`.
+    fn painted_text(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        output
+            .shapes
+            .iter()
+            .for_each(|c| walk(&c.shape, &mut texts));
+        texts
+    }
+
+    #[test]
+    fn menu_text_does_not_move_when_a_row_is_hovered_or_left() {
+        let (mut app, ctx, _dir) = app_on_files();
+        let a = row_of(&app, "a.txt");
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: Some(a),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        let first = first_menu_entry(&mut app, &ctx);
+        let menu = ctx
+            .memory(|m| m.area_rect(egui::Id::new("context-menu")))
+            .unwrap();
+        let style = ctx.global_style();
+        let pitch = style.spacing.interact_size.y + style.spacing.item_spacing.y;
+
+        let positions = |app: &mut ExploreApp, pointer: egui::Pos2| {
+            pointer_at(app, &ctx, pointer);
+            frames_over(app, &ctx, 0.6);
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(1100.0, 700.0),
+                )),
+                ..RawInput::default()
+            };
+            let out = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+            let texts = painted_text(&out);
+            ["Open", "Open with", "Cut", "Copy"].map(|label| {
+                texts
+                    .iter()
+                    // Only text inside the menu (the toolbar has buttons with the same names).
+                    .find(|(t, p)| t == label && menu.contains(*p))
+                    .map(|(_, p)| *p)
+                    .unwrap_or_else(|| panic!("{label:?} was not painted"))
+            })
+        };
+
+        let away = pos2(5.0, 5.0);
+        let idle = positions(&mut app, away);
+        let states = [
+            ("hovering Open with", first + vec2(0.0, pitch)),
+            ("away, with its submenu still open", away),
+            ("hovering Cut", first + vec2(0.0, 2.5 * pitch)),
+            ("away again", away),
+        ];
+        for (what, pointer) in states {
+            let now = positions(&mut app, pointer);
+            for (label, (before, after)) in ["Open", "Open with", "Cut", "Copy"]
+                .iter()
+                .zip(idle.iter().zip(now.iter()))
+            {
+                assert!(
+                    (before.x - after.x).abs() < 0.01 && (before.y - after.y).abs() < 0.01,
+                    "the text \"{label}\" moved from {before:?} to {after:?} while {what}"
+                );
+            }
+        }
+        // And every entry's text starts at the same left edge.
+        assert!(
+            (idle[0].x - idle[1].x).abs() < 0.01 && (idle[0].x - idle[2].x).abs() < 0.01,
+            "entries are not aligned: {idle:?}"
         );
     }
 }

@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
+use eframe::egui::containers::menu::menu_style;
 use eframe::egui::{self, Align, Button, Context, Id, LayerId, Layout, Popup, PopupKind, Pos2};
+use explore_core::context_menu::ExtraItem;
 use explore_platform::{AppInfo, Platform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +15,8 @@ pub enum Target {
     Background,
     /// Right-click on a folder in the sidebar.
     Sidebar,
+    /// Right-click on the address bar: a breadcrumb's folder, or the current folder.
+    Address,
 }
 
 /// Whether the folder can be pinned to, or unpinned from, the sidebar.
@@ -29,6 +33,8 @@ pub enum MenuAction {
     Open,
     OpenInNewTab,
     OpenWith(PathBuf),
+    /// A user-defined entry from `context-menu.json`.
+    OpenExtra(ExtraItem),
     Cut,
     Copy,
     CopyPath,
@@ -54,6 +60,8 @@ pub struct MenuInput<'a> {
     pub folder: bool,
     pub can_paste: bool,
     pub pin: PinChoice,
+    /// The user's own entries for the single item selected (see `context-menu.json`).
+    pub extras: &'a [ExtraItem],
     /// For a sidebar favorite: its position and how many favorites there are, so the menu
     /// can offer Move up / Move down.
     pub favorite: Option<(usize, usize)>,
@@ -85,26 +93,34 @@ impl MenuState {
     }
 }
 
+/// The submenu of user-defined entries, shown below "Open with".
+const EXTRA_LABEL: &str = "Extra";
+
 fn id() -> Id {
     Id::new("context-menu")
 }
 
-/// Open the menu at `anchor`.
-pub fn open(
-    ctx: &Context,
-    anchor: Pos2,
-    target: Target,
-    paths: Vec<PathBuf>,
-    folder: bool,
-) -> MenuState {
-    Popup::open_id(ctx, id());
-    MenuState {
-        anchor,
-        target,
-        paths,
-        folder,
-        apps: None,
+impl MenuState {
+    /// A menu to open at `anchor`; see [`start`].
+    pub fn new(anchor: Pos2, target: Target, paths: Vec<PathBuf>, folder: bool) -> Self {
+        Self {
+            anchor,
+            target,
+            paths,
+            folder,
+            apps: None,
+        }
     }
+}
+
+/// Start showing the menu (from the next [`show`]).
+pub fn start(ctx: &Context) {
+    Popup::open_id(ctx, id());
+}
+
+/// Stop showing the menu.
+pub fn close(ctx: &Context) {
+    Popup::close_id(ctx, id());
 }
 
 /// Draw the menu. Returns the chosen action (if any) and whether it is still open.
@@ -119,6 +135,10 @@ pub fn show(
     let shown = Popup::new(id(), ctx.clone(), state.anchor, LayerId::background())
         .kind(PopupKind::Menu)
         .layout(Layout::top_down_justified(Align::Min))
+        // The standard menu look: no resting background or border on entries, including
+        // ones with a submenu (otherwise those alone get a background, and shift by the
+        // border's width while their submenu is open).
+        .style(menu_style)
         .gap(0.0)
         .open_memory(None)
         .show(|ui| {
@@ -127,6 +147,7 @@ pub fn show(
                 Target::Items => items(ui, state, input, platform, &mut action),
                 Target::Background => background(ui, input, &mut action),
                 Target::Sidebar => sidebar(ui, input, &mut action),
+                Target::Address => address(ui, input, &mut action),
             }
         });
     (action, shown.is_some())
@@ -182,6 +203,15 @@ fn items(
                 };
                 if ui.button(label).clicked() {
                     *action = Some(MenuAction::OpenWith(app.path.clone()));
+                }
+            }
+        });
+    }
+    if !input.extras.is_empty() {
+        ui.menu_button(EXTRA_LABEL, |ui| {
+            for item in input.extras {
+                if ui.button(&item.name).clicked() {
+                    *action = Some(MenuAction::OpenExtra(item.clone()));
                 }
             }
         });
@@ -290,6 +320,32 @@ fn sidebar(ui: &mut egui::Ui, input: &MenuInput<'_>, action: &mut Option<MenuAct
     );
 }
 
+fn address(ui: &mut egui::Ui, input: &MenuInput<'_>, action: &mut Option<MenuAction>) {
+    pick(action, MenuAction::Open, entry(ui, "Open", "", true));
+    pick(
+        action,
+        MenuAction::OpenInNewTab,
+        entry(ui, "Open in new tab", "", true),
+    );
+    ui.separator();
+    pick(
+        action,
+        MenuAction::CopyPath,
+        entry(ui, "Copy path", "", true),
+    );
+    pin_entry(ui, input.pin, action);
+    pick(
+        action,
+        MenuAction::Terminal,
+        entry(ui, "Open terminal here", "⌘⌥T", true),
+    );
+    pick(
+        action,
+        MenuAction::Reveal,
+        entry(ui, "Show in Finder", "", true),
+    );
+}
+
 fn background(ui: &mut egui::Ui, input: &MenuInput<'_>, action: &mut Option<MenuAction>) {
     pick(
         action,
@@ -310,7 +366,7 @@ fn background(ui: &mut egui::Ui, input: &MenuInput<'_>, action: &mut Option<Menu
     pick(
         action,
         MenuAction::Terminal,
-        entry(ui, "Open terminal here", "", true),
+        entry(ui, "Open terminal here", "⌘⌥T", true),
     );
     pick(
         action,

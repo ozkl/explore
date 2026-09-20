@@ -89,6 +89,11 @@ pub struct Browser {
     pending_scroll: Option<f32>,
     /// Paths to select once the next load lands (e.g. the result of a paste).
     pending_select: Vec<PathBuf>,
+    /// The pending selection came from typing a path: if it is a hidden file, show hidden
+    /// files so it can actually be seen.
+    reveal_hidden: bool,
+    /// Set when hidden files were switched on to reveal a file; taken by the UI as a notice.
+    reveal_notice: Option<String>,
     type_ahead: TypeAhead,
     scroll_to_selected: bool,
     error: Option<String>,
@@ -124,6 +129,8 @@ impl Browser {
             scroll_memory: HashMap::new(),
             pending_scroll: None,
             pending_select: Vec::new(),
+            reveal_hidden: false,
+            reveal_notice: None,
             type_ahead: TypeAhead::default(),
             scroll_to_selected: false,
             error: None,
@@ -143,6 +150,30 @@ impl Browser {
 
     pub fn navigate(&mut self, to: PathBuf) {
         self.request(to, Commit::Push);
+    }
+
+    /// Go to a path typed by the user. A folder is entered. Anything else that exists (a file)
+    /// opens its folder with the item selected and scrolled into view. A path that doesn't
+    /// exist is tried as a folder, so the usual "not found" message appears.
+    pub fn go_to(&mut self, path: PathBuf) {
+        if path.is_dir() {
+            self.navigate(path);
+            return;
+        }
+        match path.parent() {
+            Some(parent) if path.symlink_metadata().is_ok() => {
+                self.clear_search(); // the target may be in the folder we're already in
+                self.select_after_load(vec![path.clone()]);
+                self.reveal_hidden = true;
+                self.navigate(parent.to_path_buf());
+            }
+            _ => self.navigate(path),
+        }
+    }
+
+    /// A notice that hidden files were switched on to reveal a file, once.
+    pub fn take_reveal_notice(&mut self) -> Option<String> {
+        self.reveal_notice.take()
     }
 
     pub fn back(&mut self) {
@@ -483,11 +514,27 @@ impl Browser {
                     self.selection.toggle(p);
                 }
                 self.scroll_to_selected = true;
+                let hidden = found
+                    .iter()
+                    .find(|p| self.all.iter().any(|e| &e.path == **p && e.hidden));
+                if let Some(hidden) = hidden
+                    && self.reveal_hidden
+                    && !self.show_hidden
+                {
+                    // Asked for by path, but invisible: switch hidden files on so it can be seen.
+                    self.show_hidden = true;
+                    self.rebuild_view();
+                    let name = hidden.file_name().unwrap_or_default().to_string_lossy();
+                    self.reveal_notice = Some(format!("Showing hidden files to reveal {name}"));
+                }
             }
         }
+        self.reveal_hidden = false;
     }
 
     fn load_failed(&mut self, dir: PathBuf, commit: Commit, err: &io::Error) {
+        self.pending_select.clear(); // whatever we meant to select can't be shown now
+        self.reveal_hidden = false;
         // The folder we're looking at was deleted or unmounted: step out to what exists.
         if commit == Commit::Reload
             && dir == self.dir
@@ -1155,5 +1202,108 @@ mod tests {
         assert_eq!(b.scroll_fraction(), 1.0);
         b.report_scroll(-3.0, 400.0);
         assert_eq!(b.scroll_fraction(), 0.0);
+    }
+
+    // ----- going to a typed path ----------------------------------------------------
+
+    #[test]
+    fn going_to_a_file_opens_its_folder_and_selects_it() {
+        let (_t, _p, mut b) = fixture();
+        let root = b.dir().to_path_buf();
+        fs::write(root.join("a/inner.txt"), "").unwrap();
+        b.go_to(root.join("a/inner.txt"));
+        settle(&mut b);
+        assert_eq!(b.dir(), root.join("a"));
+        assert_eq!(b.selected_paths(), [root.join("a/inner.txt")]);
+        assert_eq!(
+            b.take_scroll_request(),
+            b.focus_index(),
+            "and it is scrolled into view"
+        );
+        assert!(b.focus_index().is_some());
+    }
+
+    #[test]
+    fn going_to_a_file_in_the_current_folder_just_selects_and_scrolls_to_it() {
+        let (_t, _p, mut b) = fixture();
+        let root = b.dir().to_path_buf();
+        b.go_to(root.join("big.bin"));
+        settle(&mut b);
+        assert_eq!(b.dir(), root, "still in the same folder");
+        assert_eq!(b.selected_paths(), [root.join("big.bin")]);
+        assert_eq!(b.take_scroll_request(), Some(2));
+        assert!(!b.can_back(), "no pointless history entry");
+    }
+
+    #[test]
+    fn going_to_a_folder_still_enters_it_and_selects_nothing() {
+        let (_t, _p, mut b) = fixture();
+        let root = b.dir().to_path_buf();
+        b.click(1, false, false); // something selected in the old folder
+        b.go_to(root.join("a"));
+        settle(&mut b);
+        assert_eq!(b.dir(), root.join("a"));
+        assert_eq!(b.selection_len(), 0);
+    }
+
+    #[test]
+    fn going_to_a_missing_path_reports_it_and_leaves_no_stale_selection() {
+        let (_t, _p, mut b) = fixture();
+        let root = b.dir().to_path_buf();
+        b.go_to(root.join("nope.txt"));
+        settle(&mut b);
+        assert!(b.error().unwrap().contains("nope.txt"));
+        assert_eq!(b.dir(), root);
+        // If a file of that name shows up later, it must not be selected by a forgotten request.
+        fs::write(root.join("nope.txt"), "").unwrap();
+        b.refresh();
+        settle(&mut b);
+        assert_eq!(b.selection_len(), 0);
+    }
+
+    #[test]
+    fn going_to_a_hidden_file_shows_hidden_files_so_it_can_be_seen() {
+        let (_t, _p, mut b) = fixture();
+        let root = b.dir().to_path_buf();
+        assert!(!b.show_hidden());
+        b.go_to(root.join(".hidden"));
+        settle(&mut b);
+        assert!(b.show_hidden(), "the file would otherwise be invisible");
+        assert_eq!(b.selected_paths(), [root.join(".hidden")]);
+        assert!(b.take_reveal_notice().unwrap().contains(".hidden"));
+        assert_eq!(b.take_reveal_notice(), None, "the notice is delivered once");
+    }
+
+    #[test]
+    fn an_ordinary_file_does_not_touch_the_hidden_setting() {
+        let (_t, _p, mut b) = fixture();
+        let root = b.dir().to_path_buf();
+        b.go_to(root.join("b.txt"));
+        settle(&mut b);
+        assert!(!b.show_hidden());
+        assert_eq!(b.take_reveal_notice(), None);
+    }
+
+    #[test]
+    fn a_hidden_paste_result_does_not_change_the_hidden_setting() {
+        // Only a typed path reveals hidden files; other "select these" requests never do.
+        let (_t, _p, mut b) = fixture();
+        let root = b.dir().to_path_buf();
+        b.select_after_load(vec![root.join(".hidden")]);
+        b.refresh();
+        settle(&mut b);
+        assert!(!b.show_hidden());
+    }
+
+    #[test]
+    fn going_to_a_file_ends_a_search_so_the_file_is_visible() {
+        let (_t, _p, mut b) = fixture();
+        let root = b.dir().to_path_buf();
+        b.set_search("big");
+        settle_search(&mut b);
+        b.go_to(root.join("b.txt")); // not among the results, in the same folder
+        settle(&mut b);
+        assert!(b.search_query().is_none());
+        assert_eq!(b.selected_paths(), [root.join("b.txt")]);
     }
 }

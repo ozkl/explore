@@ -1,5 +1,6 @@
 //! Pure, OS-independent logic for Explore. No egui, no OS calls.
 
+pub mod context_menu;
 pub mod dnd;
 pub mod entry;
 pub mod listing;

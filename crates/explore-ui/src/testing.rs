@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use explore_core::dnd::DropEffects;
 use explore_core::entry::{EntryFlags, FileEntry, read_dir_with};
 use explore_platform::{
-    DragEndCallback, HasWindowHandle, IconImage, IconSpec, Place, Places, Platform, PointerState,
-    Result, TrashResult, Trashed, WatchHandle,
+    CommandDone, CommandSpec, DragEndCallback, HasWindowHandle, IconImage, IconSpec, Place, Places,
+    Platform, PointerState, Result, TrashResult, Trashed, WatchHandle,
 };
 
 #[derive(Default)]
@@ -26,6 +26,10 @@ pub struct FakePlatform {
     /// Records of the OS-level actions the UI asked for.
     pub revealed: Mutex<Vec<PathBuf>>,
     pub terminals: Mutex<Vec<PathBuf>>,
+    /// Commands started by user-defined menu entries.
+    pub commands: Mutex<Vec<CommandSpec>>,
+    /// When set, every command "fails" with this reason.
+    pub command_error: Mutex<Option<String>>,
     pub opened_with: Mutex<Vec<(PathBuf, PathBuf)>>,
     pub quick_looks: Mutex<Vec<Vec<PathBuf>>>,
     pub opened: Mutex<Vec<PathBuf>>,
@@ -149,6 +153,18 @@ impl Platform for FakePlatform {
     fn open_terminal(&self, dir: &Path) -> Result<()> {
         self.terminals.lock().unwrap().push(dir.to_path_buf());
         Ok(())
+    }
+
+    fn run_command(&self, spec: CommandSpec, done: CommandDone) {
+        let result = match self.command_error.lock().unwrap().clone() {
+            Some(reason) => Err(explore_platform::PlatformError::Command {
+                command: spec.program.clone(),
+                reason,
+            }),
+            None => Ok(()),
+        };
+        self.commands.lock().unwrap().push(spec);
+        done(result);
     }
 
     fn quick_look(&self, paths: &[PathBuf]) -> Result<explore_platform::QuickLookHandle> {

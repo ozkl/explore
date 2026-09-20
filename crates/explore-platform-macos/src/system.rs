@@ -7,7 +7,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use explore_platform::{AppInfo, FontFile, PlatformError, Properties, QuickLookHandle, Result};
+use explore_platform::{
+    AppInfo, CommandDone, CommandSpec, FontFile, PlatformError, Properties, QuickLookHandle, Result,
+};
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSFileManager, NSString, NSURL};
 
@@ -81,6 +83,43 @@ pub(crate) fn open_terminal(dir: &Path) -> Result<()> {
             dir.as_os_str(),
         ],
     )
+}
+
+/// Run a user-defined command on a background thread. It goes through the user's login
+/// shell: an app launched from Finder has only the bare system PATH, so `code`, `zed` or
+/// anything from Homebrew wouldn't be found otherwise. `exec "$0" "$@"` hands the program
+/// and arguments over untouched, so file names with spaces or quotes are safe.
+pub(crate) fn run_command(spec: CommandSpec, done: CommandDone) {
+    let program = spec.program.clone();
+    let fail = move |reason: String| PlatformError::Command {
+        command: program,
+        reason,
+    };
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let mut command = Command::new(shell);
+    command
+        .args(["-l", "-c", "exec \"$0\" \"$@\"", &spec.program])
+        .args(&spec.args)
+        .current_dir(&spec.cwd)
+        .stdin(Stdio::null());
+    // The wait happens off the UI thread: the program may run for a long time.
+    std::thread::spawn(move || {
+        let result = match command.output() {
+            Err(e) => Err(fail(e.to_string())),
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                // The last line is usually the error itself; shell start-up chatter is above.
+                let reason = stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map_or_else(|| format!("exited with {}", out.status), str::to_owned);
+                Err(fail(reason))
+            }
+        };
+        done(result);
+    });
 }
 
 /// Applications that can open `path`, the default one first.
@@ -243,6 +282,93 @@ mod tests {
             !apps.iter().any(|a| a.name.ends_with(".app")),
             "names are shown without .app"
         );
+    }
+
+    /// Run `program args` in `cwd` and wait for its result.
+    fn run(program: &str, args: &[&str], cwd: &Path) -> Result<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_command(
+            CommandSpec {
+                program: program.into(),
+                args: args.iter().map(|a| (*a).into()).collect(),
+                cwd: cwd.to_path_buf(),
+            },
+            Box::new(move |r| tx.send(r).unwrap()),
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the command reports back")
+    }
+
+    #[test]
+    fn a_command_runs_in_its_folder_and_gets_the_arguments_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        // A name with a space, a quote and a dollar sign must reach the program as-is.
+        let tricky = "my file's $HOME.txt";
+        run(
+            "sh",
+            &[
+                "-c",
+                "pwd > \"$1\"; printf %s \"$2\" >> \"$1\"",
+                "sh",
+                out.to_str().unwrap(),
+                tricky,
+            ],
+            dir.path(),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        let (cwd, arg) = text.split_once('\n').unwrap();
+        assert_eq!(
+            std::fs::canonicalize(cwd).unwrap(),
+            std::fs::canonicalize(dir.path()).unwrap()
+        );
+        assert_eq!(arg, tricky);
+    }
+
+    #[test]
+    fn a_failing_command_reports_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run("sh", &["-c", "echo it broke >&2; exit 3"], dir.path()).unwrap_err();
+        assert_eq!(err.to_string(), "sh: it broke");
+
+        let err = run("explore-no-such-program", &[], dir.path()).unwrap_err();
+        assert!(
+            err.to_string().starts_with("explore-no-such-program: "),
+            "{err}"
+        );
+
+        let err = run("true", &[], &dir.path().join("missing")).unwrap_err();
+        assert!(matches!(err, PlatformError::Command { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_slow_command_does_not_block_the_caller() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        run_command(
+            CommandSpec {
+                program: "sleep".into(),
+                args: vec!["0.5".into()],
+                cwd: PathBuf::from("/"),
+            },
+            Box::new(move |r| tx.send(r).unwrap()),
+        );
+        // `run_command` is called on the UI thread: it must hand the work off and return.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "returned after {:?}",
+            started.elapsed()
+        );
+        assert!(rx.try_recv().is_err(), "the command was still running");
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("it reports back when it finishes")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_command_that_succeeds_reports_ok() {
+        run("true", &[], Path::new("/")).unwrap();
     }
 
     #[test]

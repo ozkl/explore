@@ -25,6 +25,8 @@ pub enum PlatformError {
     Open { path: PathBuf, reason: String },
     #[error("clipboard: {0}")]
     Clipboard(String),
+    #[error("{command}: {reason}")]
+    Command { command: String, reason: String },
 }
 
 pub type Result<T> = std::result::Result<T, PlatformError>;
@@ -103,6 +105,19 @@ pub struct TrashResult {
     /// Items that could not be trashed, with the reason.
     pub failed: Vec<(PathBuf, String)>,
 }
+
+/// A program to run for a user-defined menu entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// A program name, looked up the way the user's own shell would, or a path.
+    pub program: String,
+    pub args: Vec<String>,
+    /// Where it runs.
+    pub cwd: PathBuf,
+}
+
+/// Called once, from any thread, when a command has finished (or failed to start).
+pub type CommandDone = Box<dyn FnOnce(Result<()>) + Send>;
 
 /// An application that can open a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +238,11 @@ pub trait Platform: Send + Sync {
 
     /// Open a terminal in `dir`.
     fn open_terminal(&self, dir: &Path) -> Result<()>;
+
+    /// Run `spec` in the background without waiting for it. `done` is told whether it
+    /// started and exited successfully, with the reason (e.g. the program's own error
+    /// message) when not.
+    fn run_command(&self, spec: CommandSpec, done: CommandDone);
 
     /// Preview `paths` in a floating window until the handle is dropped.
     fn quick_look(&self, paths: &[PathBuf]) -> Result<QuickLookHandle>;

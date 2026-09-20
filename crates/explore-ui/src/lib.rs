@@ -7,6 +7,7 @@ mod actions;
 mod address;
 mod app;
 mod browser;
+mod commands;
 mod details;
 mod dialogs;
 mod dnd;

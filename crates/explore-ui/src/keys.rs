@@ -37,6 +37,8 @@ pub struct Keys {
     /// A specific tab, from ⌘1…⌘9 (zero-based).
     pub goto_tab: Option<usize>,
     pub find: bool,
+    /// Open a terminal in the folder being viewed.
+    pub terminal: bool,
     pub quick_look: bool,
     pub toggle_preview: bool,
     pub properties: bool,
@@ -66,7 +68,9 @@ pub fn read(ctx: &egui::Context, c: &Context) -> Keys {
             return;
         }
         // Tabs and window-level commands work even while a text box has focus.
-        k.new_tab = i.consume_key(cmd, Key::T);
+        // ⌘⌥T before ⌘T, which would also match it.
+        k.terminal = i.consume_key(cmd | alt, Key::T);
+        k.new_tab = !k.terminal && i.consume_key(cmd, Key::T);
         k.close_tab = i.consume_key(cmd, Key::W);
         k.find = i.consume_key(cmd, Key::F);
         // Most specific combinations first: egui lets extra modifiers through, so ⌘1 would
@@ -218,6 +222,16 @@ mod tests {
 
     fn details(key: Key, m: Modifiers) -> Keys {
         press(key, m, ViewMode::Details, false)
+    }
+
+    #[test]
+    fn cmd_alt_t_opens_a_terminal_and_not_a_tab() {
+        let k = details(Key::T, CMD | Modifiers::ALT);
+        assert!(k.terminal);
+        assert!(!k.new_tab);
+        let k = details(Key::T, CMD);
+        assert!(k.new_tab);
+        assert!(!k.terminal);
     }
 
     #[test]

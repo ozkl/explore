@@ -13,12 +13,15 @@ use crate::subdirs::{SubState, SubdirCache};
 use crate::text_menu;
 
 const BAR_HEIGHT: f32 = 28.0;
+pub const BAR_ID: &str = "address-bar";
 
 pub enum AddressAction {
     /// A crumb or dropdown entry was clicked.
     Go(PathBuf),
     /// The user typed a path and pressed Enter.
     Submit(String),
+    /// Right-click: on a crumb (that folder) or the empty bar (the folder being viewed).
+    Menu { path: PathBuf, pos: egui::Pos2 },
 }
 
 /// What the address bar reads and updates while drawing.
@@ -48,6 +51,12 @@ impl AddressBar {
         &self.text
     }
 
+    /// Replace the text being edited, as typing would (tests).
+    #[cfg(test)]
+    pub fn set_text(&mut self, text: &str) {
+        self.text = text.to_owned();
+    }
+
     pub fn start_editing(&mut self, dir: &Path) {
         self.editing = true;
         self.focus_next = true;
@@ -67,8 +76,10 @@ impl AddressBar {
             targets,
             platform,
         } = ctx;
-        let (rect, bar) =
-            ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::click());
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::hover());
+        // A fixed id so tests can find the bar.
+        let bar = ui.interact(rect, Id::new(BAR_ID), Sense::click());
         let visuals = ui.visuals();
         ui.painter().rect(
             rect,
@@ -96,7 +107,7 @@ impl AddressBar {
         if self.editing {
             self.edit(&mut child, platform)
         } else {
-            let action = crumbs(
+            let mut action = crumbs(
                 &mut child,
                 dir,
                 places,
@@ -107,6 +118,12 @@ impl AddressBar {
             );
             if action.is_none() && bar.clicked() {
                 self.start_editing(dir);
+            }
+            if action.is_none() && bar.secondary_clicked() {
+                action = bar.interact_pointer_pos().map(|pos| AddressAction::Menu {
+                    path: dir.to_path_buf(),
+                    pos,
+                });
             }
             action
         }
@@ -216,6 +233,16 @@ fn crumbs(
         targets.add(name_button.rect, &crumb.path, TargetKind::Crumb);
         if name_button.clicked() {
             action = Some(AddressAction::Go(crumb.path.clone()));
+        }
+        if let Some(pos) = name_button
+            .secondary_clicked()
+            .then(|| name_button.interact_pointer_pos())
+            .flatten()
+        {
+            action = Some(AddressAction::Menu {
+                path: crumb.path.clone(),
+                pos,
+            });
         }
         if !reverse {
             dropdown(ui, &crumb.path, cache, show_hidden, &mut action);
