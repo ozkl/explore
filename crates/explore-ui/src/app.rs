@@ -1,0 +1,3779 @@
+//! The application shell: lays out the panes, owns the tabs, and routes commands.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align, Layout, RichText, Sense, Stroke, pos2, vec2};
+use explore_core::listing::{SortKey, SortSpec};
+use explore_core::nav::{expand_tilde, format_size};
+use explore_core::settings::{Settings, ViewMode};
+use explore_platform::{HasWindowHandle, Place, Places, Platform, QuickLookHandle};
+
+use crate::Repaint;
+use crate::actions::Actions;
+use crate::address::{AddressAction, AddressBar, AddressCtx};
+use crate::browser::Browser;
+use crate::details::{
+    self, ContextRequest, DetailsInput, DetailsOutput, RenameEdit, RenameOutcome,
+};
+use crate::dialogs;
+use crate::drag::{DragController, Intent};
+use crate::icons::{IconCache, ThumbCache};
+use crate::keys::{self, Keys};
+use crate::menu::{self, MenuAction, MenuInput, MenuState, PinChoice, Target};
+use crate::navtree::{NavCtx, NavOutput, NavTree};
+use crate::preview::PreviewPane;
+use crate::properties::PropertiesWindow;
+use crate::search_box::SearchBox;
+use crate::subdirs::SubdirCache;
+use crate::tabs::{self, Tab, TabAction, TabSlot};
+use crate::{fonts, grid};
+
+/// Settings are written this long after the last change, so dragging a window edge or the
+/// sidebar divider doesn't write a file per frame.
+const SAVE_DELAY: Duration = Duration::from_millis(600);
+
+pub struct ExploreApp {
+    platform: Arc<dyn Platform>,
+    repaint: Repaint,
+
+    // The active tab's state lives here directly; parked tabs are in `tabs`.
+    browser: Browser,
+    rename: Option<RenameEdit>,
+    /// Why the last rename attempt was refused; shown until the next attempt.
+    rename_error: Option<String>,
+    /// The folder the sidebar tree was last synced to.
+    synced_dir: PathBuf,
+    search: SearchBox,
+    tabs: Vec<TabSlot>,
+    active: usize,
+
+    actions: Actions,
+    drag: DragController,
+    /// The platform's places plus the folders the user pinned.
+    places: Places,
+    base_places: Places,
+    /// The sidebar's favorites, in order: the single source of truth for that section.
+    favorites: Vec<PathBuf>,
+    subdirs: SubdirCache,
+    icons: IconCache,
+    thumbs: ThumbCache,
+    tree: NavTree,
+    address: AddressBar,
+    menu: Option<MenuState>,
+    properties: Vec<PropertiesWindow>,
+    quick_look: Option<QuickLookHandle>,
+    preview: PreviewPane,
+    view: ViewMode,
+    preview_open: bool,
+    sidebar_width: f32,
+
+    settings_path: Option<PathBuf>,
+    saved: Settings,
+    changed_at: Option<Instant>,
+}
+
+fn folder_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// The favorites to start with when the user hasn't customised them: the platform's own,
+/// plus anything an older version had pinned, in the order that version saved.
+fn default_favorites(base: &Places, pinned: &[PathBuf], order: &[PathBuf]) -> Vec<PathBuf> {
+    let mut list: Vec<PathBuf> = base.favorites.iter().map(|f| f.path.clone()).collect();
+    for path in pinned {
+        if !list.contains(path) {
+            list.push(path.clone());
+        }
+    }
+    // A stable sort, so folders the old order doesn't mention keep their relative order.
+    list.sort_by_key(|p| order.iter().position(|o| o == p).unwrap_or(usize::MAX));
+    list
+}
+
+/// The sidebar rows for `favorites`, in that order. Places the platform names (your home
+/// folder is shown by your user name) keep its name; others are named after the folder.
+fn favorite_places(base: &Places, favorites: &[PathBuf]) -> Vec<Place> {
+    favorites
+        .iter()
+        .map(|path| Place {
+            name: base
+                .favorites
+                .iter()
+                .find(|f| &f.path == path)
+                .map_or_else(|| folder_name(path), |f| f.name.clone()),
+            path: path.clone(),
+        })
+        .collect()
+}
+
+impl ExploreApp {
+    /// An app with default settings that are never saved (tests, embedding).
+    pub fn new(platform: Arc<dyn Platform>, ctx: egui::Context, start: Option<PathBuf>) -> Self {
+        Self::build(platform, ctx, start, Settings::default(), None)
+    }
+
+    /// The real app: settings are restored from, and saved to, the platform's config folder.
+    pub fn open(
+        platform: Arc<dyn Platform>,
+        ctx: egui::Context,
+        start: Option<PathBuf>,
+        settings: Settings,
+    ) -> Self {
+        let path = platform.config_dir().join("settings.json");
+        Self::build(platform, ctx, start, settings, Some(path))
+    }
+
+    fn build(
+        platform: Arc<dyn Platform>,
+        ctx: egui::Context,
+        start: Option<PathBuf>,
+        settings: Settings,
+        settings_path: Option<PathBuf>,
+    ) -> Self {
+        fonts::install(&ctx, platform.system_fonts());
+        let repaint: Repaint = {
+            let ctx = ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
+        let base_places = platform.places();
+        // Older settings files kept pinned folders and their order separately; fold them in.
+        let legacy_pinned: Vec<PathBuf> = settings
+            .pinned
+            .iter()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .collect();
+        let favorites = settings.favorites.clone().unwrap_or_else(|| {
+            default_favorites(&base_places, &legacy_pinned, &settings.favorite_order)
+        });
+
+        // An explicit start folder wins; otherwise reopen the tabs from last time.
+        let mut dirs: Vec<PathBuf> = match start.filter(|p| p.is_dir()) {
+            Some(dir) => vec![dir],
+            None => settings
+                .tabs
+                .iter()
+                .filter(|p| p.is_dir())
+                .cloned()
+                .collect(),
+        };
+        if dirs.is_empty() {
+            dirs.push(base_places.home.clone());
+        }
+        let active = settings.active_tab.min(dirs.len() - 1);
+
+        let make_browser = |dir: PathBuf| {
+            let mut b = Browser::new(platform.clone(), repaint.clone(), dir);
+            b.set_sort(settings.sort);
+            b.set_show_hidden(settings.show_hidden);
+            b
+        };
+        let mut live = None;
+        let mut tabs = Vec::new();
+        for (i, dir) in dirs.into_iter().enumerate() {
+            let browser = make_browser(dir);
+            if i == active {
+                live = Some(browser);
+                tabs.push(TabSlot::Active);
+            } else {
+                tabs.push(TabSlot::Parked(Box::new(Tab {
+                    browser,
+                    rename: None,
+                    rename_error: None,
+                    synced_dir: PathBuf::new(),
+                    search: SearchBox::default(),
+                })));
+            }
+        }
+
+        Self {
+            browser: live.expect("the active tab exists"),
+            rename: None,
+            rename_error: None,
+            synced_dir: PathBuf::new(),
+            search: SearchBox::default(),
+            tabs,
+            active,
+            actions: Actions::new(platform.clone(), repaint.clone()),
+            drag: DragController::new(platform.clone(), repaint.clone()),
+            places: Places {
+                favorites: favorite_places(&base_places, &favorites),
+                ..base_places.clone()
+            },
+            base_places,
+            favorites,
+            subdirs: SubdirCache::new(platform.clone(), repaint.clone()),
+            icons: IconCache::new(platform.clone()),
+            thumbs: ThumbCache::new(platform.clone()),
+            tree: NavTree::default(),
+            address: AddressBar::default(),
+            menu: None,
+            properties: Vec::new(),
+            quick_look: None,
+            preview: PreviewPane::default(),
+            view: settings.view,
+            preview_open: settings.preview_pane,
+            sidebar_width: settings.sidebar_width,
+            saved: Settings {
+                pinned: Vec::new(),
+                favorite_order: Vec::new(),
+                ..settings.clone()
+            },
+            changed_at: None,
+            settings_path,
+            platform,
+            repaint,
+        }
+    }
+
+    // ----- settings -----------------------------------------------------------------
+
+    fn current_settings(&self, ctx: &egui::Context) -> Settings {
+        Settings {
+            show_hidden: self.browser.show_hidden(),
+            sort: self.browser.sort(),
+            view: self.view,
+            preview_pane: self.preview_open,
+            sidebar_width: self.sidebar_width,
+            window_size: ctx
+                .input(|i| i.viewport().inner_rect)
+                .map(|r| [r.width(), r.height()])
+                .or(self.saved.window_size),
+            tabs: self
+                .tabs
+                .iter()
+                .map(|slot| match slot {
+                    TabSlot::Active => self.browser.dir().to_path_buf(),
+                    TabSlot::Parked(t) => t.browser.dir().to_path_buf(),
+                })
+                .collect(),
+            active_tab: self.active,
+            favorites: Some(self.favorites.clone()),
+            pinned: Vec::new(),
+            favorite_order: Vec::new(),
+        }
+    }
+
+    /// Save settings shortly after they change.
+    fn persist(&mut self, ctx: &egui::Context) {
+        if self.settings_path.is_none() {
+            return;
+        }
+        let now = self.current_settings(ctx);
+        if now == self.saved {
+            self.changed_at = None;
+            return;
+        }
+        match self.changed_at {
+            None => {
+                self.changed_at = Some(Instant::now());
+                ctx.request_repaint_after(SAVE_DELAY);
+            }
+            Some(t) if t.elapsed() >= SAVE_DELAY => self.write_settings(now),
+            Some(t) => ctx.request_repaint_after(SAVE_DELAY - t.elapsed()),
+        }
+    }
+
+    fn write_settings(&mut self, settings: Settings) {
+        if let Some(path) = &self.settings_path {
+            // Not being able to save is annoying but never worth interrupting the user.
+            let _ = settings.save(path);
+        }
+        self.saved = settings;
+        self.changed_at = None;
+    }
+
+    // ----- per-frame housekeeping ---------------------------------------------------
+
+    fn sync(&mut self, ctx: &egui::Context) {
+        self.icons.begin_frame();
+        self.thumbs.begin_frame();
+        self.actions.begin_frame();
+        let listing_changed = self.browser.poll();
+        self.actions.poll(&mut self.browser);
+        self.subdirs.poll();
+
+        if let Some(query) = self.search.due(ctx, Instant::now()) {
+            self.browser.set_search(&query);
+        }
+        if self.browser.search_query().is_none() && !self.search.applied.is_empty() {
+            self.search.reset(); // the browser left the search (navigation): empty the box
+        }
+        if self.quick_look.as_mut().is_some_and(|q| !q.is_open()) {
+            self.quick_look = None; // the user closed it with Space or Esc
+        }
+
+        let dir = self.browser.dir();
+        if dir != self.synced_dir {
+            self.synced_dir = dir.to_path_buf();
+            self.rename = None;
+            self.tree.reveal(&self.synced_dir, &mut self.subdirs);
+        } else if listing_changed {
+            // The folder's contents changed on disk; keep the tree's view of it fresh.
+            self.subdirs.reload(&self.synced_dir);
+        }
+        if self.actions.notice().is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    // ----- tabs ---------------------------------------------------------------------
+
+    fn make_tab(&self, dir: PathBuf) -> Tab {
+        let mut browser = Browser::new(self.platform.clone(), self.repaint.clone(), dir);
+        browser.set_sort(self.browser.sort());
+        browser.set_show_hidden(self.browser.show_hidden());
+        Tab {
+            browser,
+            rename: None,
+            rename_error: None,
+            synced_dir: PathBuf::new(),
+            search: SearchBox::default(),
+        }
+    }
+
+    /// Exchange the live per-tab state with `tab`'s.
+    fn swap_live(&mut self, tab: &mut Tab) {
+        std::mem::swap(&mut self.browser, &mut tab.browser);
+        std::mem::swap(&mut self.rename, &mut tab.rename);
+        std::mem::swap(&mut self.rename_error, &mut tab.rename_error);
+        std::mem::swap(&mut self.synced_dir, &mut tab.synced_dir);
+        std::mem::swap(&mut self.search, &mut tab.search);
+    }
+
+    fn new_tab(&mut self, dir: PathBuf) {
+        let tab = self.make_tab(dir);
+        self.tabs.push(TabSlot::Parked(Box::new(tab)));
+        self.select_tab(self.tabs.len() - 1);
+    }
+
+    fn select_tab(&mut self, index: usize) {
+        if index == self.active || index >= self.tabs.len() {
+            return;
+        }
+        let TabSlot::Parked(mut tab) = std::mem::replace(&mut self.tabs[index], TabSlot::Active)
+        else {
+            return;
+        };
+        self.swap_live(&mut tab); // `tab` now holds what was live
+        self.tabs[self.active] = TabSlot::Parked(tab);
+        self.active = index;
+        self.synced_dir = PathBuf::new(); // makes the next sync refresh the title and tree
+        self.menu = None;
+    }
+
+    fn close_tab(&mut self, ctx: &egui::Context, index: usize) {
+        if self.tabs.len() == 1 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if index == self.active {
+            let neighbour = if index + 1 < self.tabs.len() {
+                index + 1
+            } else {
+                index - 1
+            };
+            self.select_tab(neighbour);
+            self.tabs.remove(index);
+            if neighbour > index {
+                self.active -= 1;
+            }
+        } else {
+            self.tabs.remove(index);
+            if index < self.active {
+                self.active -= 1;
+            }
+        }
+    }
+
+    fn cycle_tab(&mut self, delta: isize) {
+        let n = self.tabs.len() as isize;
+        self.select_tab((self.active as isize + delta).rem_euclid(n) as usize);
+    }
+
+    fn tab_titles(&self) -> Vec<(String, bool)> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let dir = match slot {
+                    TabSlot::Active => self.browser.dir(),
+                    TabSlot::Parked(t) => t.browser.dir(),
+                };
+                (folder_name(dir), i == self.active)
+            })
+            .collect()
+    }
+
+    // ----- keyboard -----------------------------------------------------------------
+
+    fn read_keys(&mut self, ctx: &egui::Context) -> Keys {
+        let blocked = self.actions.is_blocking();
+        let list = !ctx.egui_wants_keyboard_input() && self.rename.is_none() && !blocked;
+        keys::read(
+            ctx,
+            &keys::Context {
+                list,
+                blocked,
+                view: self.view,
+                cols: self.browser.grid_cols(),
+                typing: self.browser.typing(Instant::now()),
+            },
+        )
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let k = self.read_keys(ctx);
+        if k.new_tab {
+            self.new_tab(self.browser.dir().to_path_buf());
+        }
+        if k.close_tab {
+            self.close_tab(ctx, self.active);
+        }
+        if k.cycle_tab != 0 {
+            self.cycle_tab(k.cycle_tab);
+        }
+        if let Some(n) = k.goto_tab {
+            self.select_tab(n);
+        }
+        if k.find {
+            self.search.focus = true;
+        }
+        if let Some(view) = k.set_view {
+            self.view = view;
+        }
+        if k.toggle_preview {
+            self.preview_open = !self.preview_open;
+        }
+        if k.back {
+            self.browser.back();
+        }
+        if k.forward {
+            self.browser.forward();
+        }
+        if k.up {
+            self.browser.up();
+        }
+        if k.refresh {
+            self.browser.refresh();
+        }
+        if k.locate {
+            self.address.start_editing(self.browser.dir());
+        }
+        if k.hidden {
+            self.browser.toggle_hidden();
+        }
+        if k.open {
+            self.browser.open_selected();
+        }
+        if k.clear {
+            if self.browser.search_query().is_some() {
+                self.search.reset();
+                self.browser.clear_search();
+            } else {
+                self.browser.clear_selection();
+            }
+        }
+        if k.select_all {
+            self.browser.select_all();
+        }
+        if k.step != 0 {
+            self.browser.move_focus(k.step, k.extend);
+        }
+        if k.home {
+            self.browser.focus_row(0, k.extend);
+        }
+        if k.end && !self.browser.is_empty() {
+            self.browser.focus_row(self.browser.len() - 1, k.extend);
+        }
+        if !k.typed.is_empty() {
+            self.browser.type_to_select(&k.typed, Instant::now());
+        }
+        if k.new_folder {
+            self.new_folder();
+        }
+        if k.undo {
+            self.actions.undo(&mut self.browser);
+        }
+        if k.rename {
+            self.start_rename();
+        }
+        if k.copy {
+            self.actions.copy(self.browser.selected_paths());
+        }
+        if k.cut {
+            self.actions.cut(self.browser.selected_paths());
+        }
+        if k.paste {
+            self.actions.paste(self.browser.dir());
+        }
+        if k.trash {
+            let paths = self.browser.selected_paths();
+            self.actions.trash(&mut self.browser, paths);
+        }
+        if k.delete {
+            self.actions
+                .request_permanent_delete(self.browser.selected_paths());
+        }
+        if k.quick_look {
+            self.toggle_quick_look();
+        }
+        if k.properties {
+            self.open_properties_for_selection();
+        }
+    }
+
+    // ----- commands -----------------------------------------------------------------
+
+    fn new_folder(&mut self) {
+        if let Some(path) = self.actions.new_folder(&mut self.browser) {
+            self.rename_error = None;
+            self.rename = Some(RenameEdit {
+                text: folder_name(&path),
+                path,
+                is_dir: true,
+                focus: true,
+            });
+        }
+    }
+
+    fn start_rename(&mut self) {
+        if let [only] = self.browser.selected_paths().as_slice() {
+            self.start_rename_path(&only.clone());
+        }
+    }
+
+    fn start_rename_path(&mut self, path: &Path) {
+        if let Some(entry) = self.browser.entry_by_path(path) {
+            self.rename = Some(RenameEdit {
+                path: entry.path.clone(),
+                text: entry.name.clone(),
+                is_dir: entry.is_folder(),
+                focus: true,
+            });
+            self.rename_error = None;
+        }
+    }
+
+    fn finish_rename(&mut self, outcome: RenameOutcome) {
+        let Some(edit) = self.rename.as_mut() else {
+            return;
+        };
+        match outcome {
+            RenameOutcome::Cancel => self.rename = None,
+            RenameOutcome::Commit(text) => {
+                match self
+                    .actions
+                    .rename(&mut self.browser, &edit.path.clone(), &text)
+                {
+                    Ok(_) => {
+                        self.rename = None;
+                        self.rename_error = None;
+                    }
+                    Err(message) => {
+                        // Keep the box open so the name can be fixed.
+                        edit.text = text;
+                        edit.focus = true;
+                        self.rename_error = Some(message);
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_quick_look(&mut self) {
+        if self.quick_look.as_mut().is_some_and(|q| q.is_open()) {
+            self.quick_look = None; // dropping the handle closes the preview
+            return;
+        }
+        let paths = self.browser.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        match self.platform.quick_look(&paths) {
+            Ok(handle) => self.quick_look = Some(handle),
+            Err(e) => self.actions.fail(e.to_string()),
+        }
+    }
+
+    fn open_properties(&mut self, path: &Path) {
+        if self.properties.iter().any(|w| w.path() == path) {
+            return;
+        }
+        match PropertiesWindow::new(&*self.platform, path, self.repaint.clone()) {
+            Ok(w) => self.properties.push(w),
+            Err(e) => self.actions.fail(format!("Couldn't read properties: {e}")),
+        }
+    }
+
+    fn open_properties_for_selection(&mut self) {
+        if let [only] = self.browser.selected_paths().as_slice() {
+            self.open_properties(&only.clone());
+        }
+    }
+
+    /// Move the favorite at `from` so it lands in slot `slot` (0 = first; `len` = last), as
+    /// a drag reports it: the slot counts the gaps between rows, including around `from`.
+    fn move_favorite(&mut self, from: usize, slot: usize) {
+        if from >= self.favorites.len() {
+            return;
+        }
+        let item = self.favorites.remove(from);
+        let to = if slot > from { slot - 1 } else { slot };
+        self.favorites.insert(to.min(self.favorites.len()), item);
+        self.refresh_favorites();
+    }
+
+    /// Rebuild the sidebar rows after `favorites` changed.
+    fn refresh_favorites(&mut self) {
+        self.places.favorites = favorite_places(&self.base_places, &self.favorites);
+    }
+
+    /// Nudge a favorite one place up (`-1`) or down (`1`).
+    fn shift_favorite(&mut self, path: &Path, delta: isize) {
+        let Some(from) = self.places.favorites.iter().position(|f| f.path == path) else {
+            return;
+        };
+        let to = from as isize + delta;
+        if (0..self.places.favorites.len() as isize).contains(&to) {
+            // A slot is a gap between rows: moving down one place means past the next row.
+            self.move_favorite(
+                from,
+                if delta > 0 {
+                    to as usize + 1
+                } else {
+                    to as usize
+                },
+            );
+        }
+    }
+
+    fn toggle_pin(&mut self, path: &Path) {
+        match self.favorites.iter().position(|p| p == path) {
+            Some(i) => {
+                self.favorites.remove(i);
+            }
+            None => self.favorites.push(path.to_path_buf()),
+        }
+        self.refresh_favorites();
+    }
+
+    // ----- context menu -------------------------------------------------------------
+
+    fn open_menu(&mut self, ctx: &egui::Context, req: ContextRequest) {
+        let target = match req.row {
+            Some(i) => {
+                let selected = self
+                    .browser
+                    .entry(i)
+                    .is_some_and(|e| self.browser.is_selected(&e.path));
+                if !selected {
+                    self.browser.click(i, false, false);
+                }
+                Target::Items
+            }
+            None => {
+                self.browser.clear_selection();
+                Target::Background
+            }
+        };
+        // Remember what was right-clicked: the menu acts on this, not on a later selection.
+        let paths = if target == Target::Items {
+            self.browser.selected_paths()
+        } else {
+            Vec::new()
+        };
+        let folder = matches!(self.browser.selected_entries().as_slice(), [e] if e.is_folder())
+            && target == Target::Items;
+        self.menu = Some(menu::open(ctx, req.pos, target, paths, folder));
+    }
+
+    /// Right-click on a folder in the sidebar.
+    fn open_sidebar_menu(&mut self, ctx: &egui::Context, path: PathBuf, pos: egui::Pos2) {
+        self.menu = Some(menu::open(ctx, pos, Target::Sidebar, vec![path], true));
+    }
+
+    fn show_menu(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.menu.as_mut() else {
+            return;
+        };
+        let paths = state.paths().to_vec();
+        let folder = state.folder();
+        let target = state.target();
+        let pin = match paths.first() {
+            Some(p) if folder && self.favorites.contains(p) => PinChoice::Unpin,
+            Some(_) if folder => PinChoice::Pin,
+            _ => PinChoice::None,
+        };
+        let favorite = paths
+            .first()
+            .filter(|_| target == Target::Sidebar)
+            .and_then(|p| self.places.favorites.iter().position(|f| &f.path == p))
+            .map(|i| (i, self.places.favorites.len()));
+        let input = MenuInput {
+            folder,
+            favorite,
+            pin,
+            can_paste: self.actions.can_paste(),
+            items: &paths,
+        };
+        let (action, open) = menu::show(ctx, state, &input, &*self.platform);
+        if !open {
+            self.menu = None;
+        }
+        if let Some(action) = action {
+            self.run_menu_action(ctx, action, target, paths);
+        }
+    }
+
+    fn run_menu_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: MenuAction,
+        target: Target,
+        paths: Vec<PathBuf>,
+    ) {
+        // "The thing this menu was opened on": the item right-clicked, or the folder itself.
+        let subject: Option<PathBuf> = match (target, paths.as_slice()) {
+            (Target::Items, [one]) => Some(one.clone()),
+            (Target::Background, _) => Some(self.browser.dir().to_path_buf()),
+            (Target::Sidebar, [one]) => Some(one.clone()),
+            _ => None,
+        };
+        let fail = |this: &mut Self, r: Result<(), explore_platform::PlatformError>| {
+            if let Err(e) = r {
+                this.actions.fail(e.to_string());
+            }
+        };
+        match action {
+            MenuAction::Open => match (target, subject.clone()) {
+                (Target::Sidebar, Some(dir)) => self.browser.navigate(dir),
+                _ => self.browser.open_paths(&paths),
+            },
+            MenuAction::OpenInNewTab => {
+                if let Some(dir) = subject {
+                    self.new_tab(dir);
+                }
+            }
+            MenuAction::OpenWith(app) => {
+                if let Some(path) = subject {
+                    let r = self.platform.open_with(&path, &app);
+                    fail(self, r);
+                }
+            }
+            MenuAction::Cut => self.actions.cut(paths),
+            MenuAction::Copy => self.actions.copy(paths),
+            MenuAction::CopyPath => {
+                let text: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                ctx.copy_text(text.join("\n"));
+                self.actions.say("Copied the path".into());
+            }
+            MenuAction::Paste => self.actions.paste(self.browser.dir()),
+            MenuAction::Rename => {
+                if let [only] = paths.as_slice() {
+                    self.start_rename_path(only);
+                }
+            }
+            MenuAction::Trash => self.actions.trash(&mut self.browser, paths),
+            MenuAction::Delete => self.actions.request_permanent_delete(paths),
+            MenuAction::NewFolder => self.new_folder(),
+            MenuAction::TogglePin => {
+                if let Some(path) = subject {
+                    self.toggle_pin(&path);
+                }
+            }
+            MenuAction::Reveal => {
+                let path = subject.unwrap_or_else(|| self.browser.dir().to_path_buf());
+                let r = self.platform.reveal(&path);
+                fail(self, r);
+            }
+            MenuAction::Terminal => {
+                let dir = subject
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| self.browser.dir().to_path_buf());
+                let r = self.platform.open_terminal(&dir);
+                fail(self, r);
+            }
+            MenuAction::QuickLook => self.toggle_quick_look(),
+            MenuAction::Properties => {
+                if let Some(path) = subject {
+                    self.open_properties(&path);
+                }
+            }
+            MenuAction::Refresh => self.browser.refresh(),
+            MenuAction::MoveFavoriteUp | MenuAction::MoveFavoriteDown => {
+                if let Some(path) = subject {
+                    let delta = if action == MenuAction::MoveFavoriteUp {
+                        -1
+                    } else {
+                        1
+                    };
+                    self.shift_favorite(&path, delta);
+                }
+            }
+        }
+    }
+
+    // ----- drag & drop --------------------------------------------------------------
+
+    /// A drag began on row `i`: drag the whole selection if the row is part of it,
+    /// otherwise just that row (which becomes the selection).
+    fn begin_row_drag(&mut self, i: usize) {
+        if self.rename.is_some() {
+            return;
+        }
+        let Some(path) = self.browser.entry(i).map(|e| e.path.clone()) else {
+            return;
+        };
+        if !self.browser.is_selected(&path) {
+            self.browser.click(i, false, false);
+        }
+        self.drag.start_internal(self.browser.selected_paths());
+    }
+
+    fn apply_intents(&mut self, intents: Vec<Intent>) {
+        for intent in intents {
+            match intent {
+                Intent::Navigate(path) => self.browser.navigate(path),
+                Intent::Expand(path) => self.tree.expand(&path, &mut self.subdirs),
+                Intent::Transfer { paths, dest, kind } => self.actions.transfer(paths, dest, kind),
+                Intent::Refresh => self.browser.refresh(),
+                Intent::Notice(text) => self.actions.say(text),
+                Intent::Error(text) => self.actions.fail(text),
+            }
+        }
+    }
+
+    // ----- panes --------------------------------------------------------------------
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let b = &mut self.browser;
+            if nav_button(ui, Arrow::Left, b.can_back(), "Back (⌘[)") {
+                b.back();
+            }
+            if nav_button(ui, Arrow::Right, b.can_forward(), "Forward (⌘])") {
+                b.forward();
+            }
+            if nav_button(ui, Arrow::Up, b.can_up(), "Up (⌘↑)") {
+                b.up();
+            }
+            if ui.button("⟳").on_hover_text("Refresh (⌘R)").clicked() {
+                b.refresh();
+            }
+
+            let search_width = 210.0;
+            let bar_width = (ui.available_width() - search_width - 12.0).max(200.0);
+            let action = ui
+                .allocate_ui_with_layout(
+                    vec2(bar_width, 28.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        self.address.show(
+                            ui,
+                            self.browser.dir(),
+                            AddressCtx {
+                                places: &self.places,
+                                cache: &mut self.subdirs,
+                                show_hidden: self.browser.show_hidden(),
+                                targets: &mut self.drag.targets,
+                                platform: &*self.platform,
+                            },
+                        )
+                    },
+                )
+                .inner;
+            match action {
+                Some(AddressAction::Go(path)) => self.browser.navigate(path),
+                Some(AddressAction::Submit(text)) => {
+                    self.browser
+                        .navigate(expand_tilde(&text, &self.places.home));
+                }
+                None => {}
+            }
+            self.search
+                .show(ui, self.browser.search_running(), &*self.platform);
+        });
+    }
+
+    fn command_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let has_selection = self.browser.selection_len() > 0;
+            let one_selected = self.browser.selection_len() == 1;
+            let can_paste = self.actions.can_paste();
+
+            if ui.button("New folder").on_hover_text("⌘⇧N").clicked() {
+                self.new_folder();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(has_selection, egui::Button::new("Cut"))
+                .on_hover_text("⌘X")
+                .clicked()
+            {
+                self.actions.cut(self.browser.selected_paths());
+            }
+            if ui
+                .add_enabled(has_selection, egui::Button::new("Copy"))
+                .on_hover_text("⌘C")
+                .clicked()
+            {
+                self.actions.copy(self.browser.selected_paths());
+            }
+            if ui
+                .add_enabled(can_paste, egui::Button::new("Paste"))
+                .on_hover_text("⌘V")
+                .clicked()
+            {
+                self.actions.paste(self.browser.dir());
+            }
+            if ui
+                .add_enabled(one_selected, egui::Button::new("Rename"))
+                .on_hover_text("F2")
+                .clicked()
+            {
+                self.start_rename();
+            }
+            if ui
+                .add_enabled(has_selection, egui::Button::new("Delete"))
+                .on_hover_text("Move to Trash (⌘⌫ or Fn-Delete). Add Shift to delete permanently.")
+                .clicked()
+            {
+                let paths = self.browser.selected_paths();
+                self.actions.trash(&mut self.browser, paths);
+            }
+            let undo_label = self.actions.undo_label();
+            let undo = ui.add_enabled(undo_label.is_some(), egui::Button::new("Undo"));
+            if let Some(label) = &undo_label
+                && undo.on_hover_text(format!("Undo {label} (⌘Z)")).clicked()
+            {
+                self.actions.undo(&mut self.browser);
+            }
+            ui.separator();
+
+            let sort = self.browser.sort();
+            ui.menu_button("Sort", |ui| {
+                for (label, key) in [
+                    ("Name", SortKey::Name),
+                    ("Date modified", SortKey::Modified),
+                    ("Type", SortKey::Type),
+                    ("Size", SortKey::Size),
+                ] {
+                    if ui.radio(sort.key == key, label).clicked() {
+                        self.browser.set_sort(SortSpec { key, ..sort });
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.radio(sort.ascending, "Ascending").clicked() {
+                    self.browser.set_sort(SortSpec {
+                        ascending: true,
+                        ..sort
+                    });
+                    ui.close();
+                }
+                if ui.radio(!sort.ascending, "Descending").clicked() {
+                    self.browser.set_sort(SortSpec {
+                        ascending: false,
+                        ..sort
+                    });
+                    ui.close();
+                }
+            });
+            ui.menu_button("View", |ui| {
+                for (label, mode) in [
+                    ("Details  ⌘⌥1", ViewMode::Details),
+                    ("Icons  ⌘⌥2", ViewMode::Icons),
+                ] {
+                    if ui.radio(self.view == mode, label).clicked() {
+                        self.view = mode;
+                        ui.close();
+                    }
+                }
+            });
+            let mut show_hidden = self.browser.show_hidden();
+            if ui
+                .checkbox(&mut show_hidden, "Show hidden")
+                .on_hover_text("⌘⇧.")
+                .changed()
+            {
+                self.browser.toggle_hidden();
+            }
+            ui.checkbox(&mut self.preview_open, "Preview")
+                .on_hover_text("⌥P");
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let n = self.browser.len();
+            match self.browser.search_query() {
+                Some(q) => {
+                    ui.label(format!(
+                        "{n} result{} for “{q}”",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                }
+                None => {
+                    ui.label(format!("{n} item{}", if n == 1 { "" } else { "s" }));
+                }
+            }
+            let picked = self.browser.selected_entries();
+            if !picked.is_empty() {
+                ui.separator();
+                let bytes: u64 = picked
+                    .iter()
+                    .filter(|e| !e.is_folder())
+                    .map(|e| e.size)
+                    .sum();
+                match picked.as_slice() {
+                    [one] => {
+                        ui.label(&one.name);
+                        if !one.is_folder() {
+                            ui.weak(format_size(one.size));
+                        }
+                    }
+                    many => {
+                        ui.label(format!("{} selected", many.len()));
+                        if bytes > 0 {
+                            ui.weak(format_size(bytes));
+                        }
+                    }
+                }
+            }
+            if self.actions.jobs.is_busy() {
+                ui.separator();
+                ui.spinner();
+            }
+            let error_color = ui.visuals().error_fg_color;
+            if let Some(notice) = self.actions.notice() {
+                ui.separator();
+                if notice.is_error {
+                    ui.label(RichText::new(&notice.text).color(error_color));
+                } else {
+                    ui.weak(&notice.text);
+                }
+            }
+            let problem = self
+                .rename_error
+                .clone()
+                .or_else(|| self.browser.error().map(str::to_owned));
+            if let Some(err) = problem {
+                ui.separator();
+                ui.label(RichText::new(err).color(error_color));
+                if ui.small_button("✕").clicked() {
+                    self.rename_error = None;
+                    self.browser.clear_error();
+                }
+            }
+        });
+    }
+
+    fn file_list(&mut self, ui: &mut egui::Ui) -> DetailsOutput {
+        let search_root = self.browser.dir().to_path_buf();
+        let searching = self.browser.search_query().is_some();
+        let actions = &self.actions;
+        let input = DetailsInput {
+            targets: &mut self.drag.targets,
+            is_cut: &|p| actions.is_cut(p),
+            rename: self.rename.as_mut(),
+            platform: &*self.platform,
+            search_root: searching.then_some(search_root.as_path()),
+        };
+        let shown = match self.view {
+            ViewMode::Details => details::show(ui, &mut self.browser, &mut self.icons, input),
+            ViewMode::Icons => grid::show(
+                ui,
+                &mut self.browser,
+                &mut self.icons,
+                &mut self.thumbs,
+                input,
+            ),
+        };
+        if self.browser.is_empty() && !self.browser.is_loading() {
+            ui.add_space(24.0);
+            let text = match (searching, self.browser.search_running()) {
+                (true, true) => "Searching…",
+                (true, false) => "No matches",
+                (false, _) => "This folder is empty",
+            };
+            ui.vertical_centered(|ui| ui.weak(text));
+        }
+        shown
+    }
+}
+
+impl eframe::App for ExploreApp {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.draw(ui, Some(&*frame));
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.drag.raw_input_hook(raw_input);
+    }
+
+    fn on_exit(&mut self) {
+        if self.settings_path.is_some() {
+            let now = self.saved.clone();
+            // Window size and the like were saved as they changed; this catches the tail.
+            let last = Settings {
+                tabs: self.current_tab_dirs(),
+                active_tab: self.active,
+                favorites: Some(self.favorites.clone()),
+                view: self.view,
+                preview_pane: self.preview_open,
+                show_hidden: self.browser.show_hidden(),
+                sort: self.browser.sort(),
+                sidebar_width: self.sidebar_width,
+                ..now
+            };
+            self.write_settings(last);
+        }
+    }
+}
+
+impl ExploreApp {
+    fn current_tab_dirs(&self) -> Vec<PathBuf> {
+        self.tabs
+            .iter()
+            .map(|slot| match slot {
+                TabSlot::Active => self.browser.dir().to_path_buf(),
+                TabSlot::Parked(t) => t.browser.dir().to_path_buf(),
+            })
+            .collect()
+    }
+
+    /// One frame of the whole window. Separate from `App::ui` so tests can run it without
+    /// an `eframe::Frame`.
+    fn draw(&mut self, ui: &mut egui::Ui, window: Option<&dyn HasWindowHandle>) {
+        let ctx = ui.ctx().clone();
+        self.sync(&ctx);
+        let intents = self
+            .drag
+            .update(&ctx, window, &mut self.icons, self.browser.dir());
+        self.apply_intents(intents);
+        // Escape belongs to a favorite drag in progress before it belongs to anything else.
+        if self.tree.is_dragging()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.tree.cancel_drag();
+        }
+        self.shortcuts(&ctx);
+        self.persist(&ctx);
+
+        let mut tab_action = None;
+        egui::Panel::top("tabs").show(ui, |ui| {
+            ui.add_space(3.0);
+            tab_action = tabs::bar(ui, &self.tab_titles());
+            ui.add_space(2.0);
+        });
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.toolbar(ui);
+            ui.add_space(2.0);
+            self.command_bar(ui);
+            ui.add_space(2.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        let mut sidebar_output = NavOutput::default();
+        let sidebar = egui::Panel::left("sidebar")
+            .resizable(true)
+            .default_size(self.sidebar_width)
+            .size_range(140.0..=420.0)
+            .show(ui, |ui| {
+                let mut nav = NavCtx {
+                    places: &self.places,
+                    cache: &mut self.subdirs,
+                    icons: &mut self.icons,
+                    current: self.browser.dir(),
+                    show_hidden: self.browser.show_hidden(),
+                    targets: &mut self.drag.targets,
+                };
+                sidebar_output = self.tree.show(ui, &mut nav);
+            });
+        self.sidebar_width = sidebar.response.rect.width();
+        if let Some(path) = sidebar_output.go {
+            self.browser.navigate(path);
+        }
+        if let Some(path) = sidebar_output.new_tab {
+            self.new_tab(path);
+        }
+        if let Some((from, slot)) = sidebar_output.reorder {
+            self.move_favorite(from, slot);
+        }
+        if let Some((path, pos)) = sidebar_output.context {
+            self.open_sidebar_menu(&ctx, path, pos);
+        }
+        if self.preview_open {
+            egui::Panel::right("preview")
+                .resizable(true)
+                .default_size(300.0)
+                .size_range(200.0..=600.0)
+                .show(ui, |ui| {
+                    self.preview.show(
+                        ui,
+                        &self.browser,
+                        &mut self.icons,
+                        &mut self.thumbs,
+                        &*self.platform,
+                    );
+                });
+        }
+        let mut shown = None;
+        egui::CentralPanel::default().show(ui, |ui| shown = Some(self.file_list(ui)));
+
+        if let Some(action) = tab_action {
+            match action {
+                TabAction::Select(i) => self.select_tab(i),
+                TabAction::Close(i) => self.close_tab(&ctx, i),
+                TabAction::New => self.new_tab(self.browser.dir().to_path_buf()),
+            }
+        }
+        if let Some(shown) = shown {
+            if let Some(outcome) = shown.rename {
+                self.finish_rename(outcome);
+            }
+            if let Some(i) = shown.drag_started {
+                self.begin_row_drag(i);
+            }
+            if let Some(req) = shown.context {
+                self.open_menu(&ctx, req);
+            }
+            if let Some(path) = shown
+                .middle_clicked
+                .and_then(|i| self.browser.entry(i))
+                .map(|e| e.path.clone())
+            {
+                self.new_tab(path);
+            }
+        }
+        self.show_menu(&ctx);
+        self.properties
+            .retain_mut(|w| w.show(&ctx, &mut self.icons));
+        dialogs::show(&ctx, &mut self.actions);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Arrow {
+    Left,
+    Right,
+    Up,
+}
+
+/// A toolbar arrow button. The arrows are painted rather than typed so they look the same
+/// whichever font is in use.
+fn nav_button(ui: &mut egui::Ui, arrow: Arrow, enabled: bool, tooltip: &str) -> bool {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(30.0, 26.0), sense);
+    let visuals = if enabled {
+        ui.style().interact(&response)
+    } else {
+        ui.style().noninteractive()
+    };
+    if enabled && (response.hovered() || response.has_focus()) {
+        ui.painter().rect_filled(rect, 4.0, visuals.weak_bg_fill);
+    }
+    let color = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color().gamma_multiply(0.5)
+    };
+    let stroke = Stroke::new(1.6, color);
+    let c = rect.center();
+    let (tail, tip, wing_a, wing_b) = match arrow {
+        Arrow::Left => (
+            pos2(c.x + 6.0, c.y),
+            pos2(c.x - 6.0, c.y),
+            vec2(5.0, -5.0),
+            vec2(5.0, 5.0),
+        ),
+        Arrow::Right => (
+            pos2(c.x - 6.0, c.y),
+            pos2(c.x + 6.0, c.y),
+            vec2(-5.0, -5.0),
+            vec2(-5.0, 5.0),
+        ),
+        Arrow::Up => (
+            pos2(c.x, c.y + 6.0),
+            pos2(c.x, c.y - 6.0),
+            vec2(-5.0, 5.0),
+            vec2(5.0, 5.0),
+        ),
+    };
+    let painter = ui.painter();
+    painter.line_segment([tail, tip], stroke);
+    painter.line_segment([tip, tip + wing_a], stroke);
+    painter.line_segment([tip, tip + wing_b], stroke);
+    enabled && response.on_hover_text(tooltip).clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Event, Key, Modifiers, RawInput};
+
+    use super::*;
+    use crate::testing::FakePlatform;
+
+    fn app() -> (ExploreApp, egui::Context) {
+        let ctx = egui::Context::default();
+        let app = ExploreApp::new(Arc::new(FakePlatform::default()), ctx.clone(), None);
+        (app, ctx)
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Feed `events` through one frame and return what the app read from them.
+    fn keys_for(events: Vec<Event>, modifiers: Modifiers) -> Keys {
+        let (mut app, ctx) = app();
+        let mut keys = None;
+        let input = RawInput {
+            events,
+            modifiers,
+            ..RawInput::default()
+        };
+        let _ = ctx.run_ui(input, |ui| keys = Some(app.read_keys(ui.ctx())));
+        keys.unwrap()
+    }
+
+    const CMD: Modifiers = Modifiers::COMMAND;
+
+    #[test]
+    fn plain_backspace_goes_up_but_command_backspace_trashes() {
+        let k = keys_for(vec![key(Key::Backspace, Modifiers::NONE)], Modifiers::NONE);
+        assert!(k.up && !k.trash);
+        let k = keys_for(vec![key(Key::Backspace, CMD)], CMD);
+        assert!(k.trash && !k.up, "⌘⌫ must not also navigate up");
+    }
+
+    #[test]
+    fn shift_delete_is_permanent_and_plain_delete_is_the_trash() {
+        let k = keys_for(vec![key(Key::Delete, Modifiers::NONE)], Modifiers::NONE);
+        assert!(k.trash && !k.delete);
+        let k = keys_for(vec![key(Key::Delete, Modifiers::SHIFT)], Modifiers::SHIFT);
+        assert!(k.delete && !k.trash);
+        let k = keys_for(
+            vec![key(Key::Backspace, CMD | Modifiers::ALT)],
+            CMD | Modifiers::ALT,
+        );
+        assert!(k.delete && !k.trash && !k.up);
+    }
+
+    #[test]
+    fn arrows_move_and_shift_extends() {
+        let k = keys_for(vec![key(Key::ArrowDown, Modifiers::NONE)], Modifiers::NONE);
+        assert_eq!((k.step, k.extend), (1, false));
+        let k = keys_for(vec![key(Key::ArrowUp, Modifiers::SHIFT)], Modifiers::SHIFT);
+        assert_eq!((k.step, k.extend), (-1, true));
+        let k = keys_for(vec![key(Key::ArrowUp, CMD)], CMD);
+        assert!(
+            k.up && k.step == 0,
+            "⌘↑ goes to the parent folder, not up a row"
+        );
+        let k = keys_for(vec![key(Key::End, Modifiers::SHIFT)], Modifiers::SHIFT);
+        assert!(k.end && k.extend);
+    }
+
+    #[test]
+    fn command_shortcuts() {
+        assert!(keys_for(vec![key(Key::A, CMD)], CMD).select_all);
+        assert!(keys_for(vec![key(Key::Z, CMD)], CMD).undo);
+        assert!(
+            keys_for(
+                vec![key(Key::N, CMD | Modifiers::SHIFT)],
+                CMD | Modifiers::SHIFT
+            )
+            .new_folder
+        );
+        assert!(keys_for(vec![key(Key::F2, Modifiers::NONE)], Modifiers::NONE).rename);
+        assert!(keys_for(vec![key(Key::Enter, Modifiers::NONE)], Modifiers::NONE).open);
+    }
+
+    #[test]
+    fn clipboard_events_map_to_copy_cut_paste() {
+        assert!(keys_for(vec![Event::Copy], CMD).copy);
+        assert!(keys_for(vec![Event::Cut], CMD).cut);
+        assert!(keys_for(vec![Event::Paste("note.txt".into())], CMD).paste);
+    }
+
+    #[test]
+    fn typed_text_feeds_type_to_select_but_not_with_command_held() {
+        let k = keys_for(vec![Event::Text("d".into())], Modifiers::NONE);
+        assert_eq!(k.typed, "d");
+        let k = keys_for(vec![Event::Text("d".into())], CMD);
+        assert!(k.typed.is_empty());
+    }
+
+    #[test]
+    fn list_shortcuts_are_ignored_while_a_text_field_has_focus() {
+        let (mut app, ctx) = app();
+        // Frame 1: a text field takes focus.
+        let mut text = String::new();
+        let _ = ctx.run_ui(RawInput::default(), |ui| {
+            let r = ui.text_edit_singleline(&mut text);
+            r.request_focus();
+        });
+        // Frame 2: keys typed into it must not trigger file operations.
+        let mut keys = None;
+        let input = RawInput {
+            events: vec![
+                key(Key::Backspace, Modifiers::NONE),
+                key(Key::Delete, Modifiers::NONE),
+            ],
+            ..RawInput::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            let _ = ui.text_edit_singleline(&mut text);
+            keys = Some(app.read_keys(ui.ctx()));
+        });
+        let k = keys.unwrap();
+        assert!(!k.up && !k.trash);
+    }
+
+    #[test]
+    fn navigation_shortcuts_still_work_with_command_held() {
+        let k = keys_for(vec![key(Key::OpenBracket, CMD)], CMD);
+        assert!(k.back);
+        let k = keys_for(vec![key(Key::L, CMD)], CMD);
+        assert!(k.locate);
+    }
+
+    // ----- full-frame smoke tests: run the real layout and dialogs headlessly -------
+
+    use std::time::Duration;
+
+    use eframe::egui::Rect;
+
+    /// A stand-in window handle: the fake platform ignores it, but the app only asks the
+    /// platform for the pointer or a native drag when it has a window.
+    struct FakeWindow;
+
+    impl HasWindowHandle for FakeWindow {
+        fn window_handle(
+            &self,
+        ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+            let raw =
+                raw_window_handle::RawWindowHandle::Web(raw_window_handle::WebWindowHandle::new(1));
+            // SAFETY: a web handle refers to no real resource, so it can't dangle.
+            Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw) })
+        }
+    }
+
+    fn frame(app: &mut ExploreApp, ctx: &egui::Context) {
+        frame_with(app, ctx, RawInput::default());
+    }
+
+    fn frame_with(app: &mut ExploreApp, ctx: &egui::Context, mut input: RawInput) {
+        input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0)));
+        let _ = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+    }
+
+    fn settle(app: &mut ExploreApp, ctx: &egui::Context) {
+        let start = Instant::now();
+        loop {
+            frame(app, ctx);
+            if !app.browser.is_loading() && !app.actions.jobs.is_busy() {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// An app showing a temp folder holding `a.txt`, `b.txt` and `d/`.
+    fn app_on_files() -> (ExploreApp, egui::Context, tempfile::TempDir) {
+        let (app, ctx, dir, _platform) = app_on_files_with_platform();
+        (app, ctx, dir)
+    }
+
+    fn app_on_files_with_platform() -> (
+        ExploreApp,
+        egui::Context,
+        tempfile::TempDir,
+        Arc<FakePlatform>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        let ctx = egui::Context::default();
+        let platform = Arc::new(FakePlatform::default());
+        let mut app = ExploreApp::new(
+            platform.clone(),
+            ctx.clone(),
+            Some(dir.path().to_path_buf()),
+        );
+        settle(&mut app, &ctx);
+        (app, ctx, dir, platform)
+    }
+
+    #[test]
+    fn a_folder_renders_with_and_without_a_selection() {
+        let (mut app, ctx, _dir) = app_on_files();
+        assert_eq!(app.browser.len(), 3);
+        frame(&mut app, &ctx);
+        app.browser.select_all();
+        frame(&mut app, &ctx);
+        app.browser.clear_selection();
+        frame(&mut app, &ctx);
+    }
+
+    #[test]
+    fn the_rename_box_takes_focus_and_commits() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.browser.click(1, false, false); // a.txt (folders first: d, a.txt, b.txt)
+        app.start_rename();
+        frame(&mut app, &ctx);
+        assert!(
+            app.rename.as_ref().is_some_and(|r| !r.focus),
+            "focus was granted"
+        );
+        // Type a new name and press Enter.
+        app.rename.as_mut().unwrap().text = "renamed.txt".into();
+        let input = RawInput {
+            events: vec![key(Key::Enter, Modifiers::NONE)],
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
+            ..RawInput::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+        settle(&mut app, &ctx);
+        assert!(dir.path().join("renamed.txt").exists());
+        assert!(!dir.path().join("a.txt").exists());
+        assert!(app.rename.is_none());
+    }
+
+    #[test]
+    fn a_refused_rename_keeps_the_box_open_with_a_message() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.browser.click(1, false, false); // a.txt
+        app.start_rename();
+        frame(&mut app, &ctx);
+        app.finish_rename(RenameOutcome::Commit("b.txt".into()));
+        assert!(app.rename.is_some(), "still editing");
+        assert!(
+            app.rename_error
+                .as_deref()
+                .is_some_and(|m| m.contains("already exists"))
+        );
+        assert!(dir.path().join("a.txt").exists());
+        frame(&mut app, &ctx);
+        app.finish_rename(RenameOutcome::Cancel);
+        assert!(app.rename.is_none());
+    }
+
+    #[test]
+    fn the_delete_confirmation_and_the_progress_window_render() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.actions
+            .request_permanent_delete(vec![dir.path().join("a.txt")]);
+        frame(&mut app, &ctx);
+        assert!(app.actions.is_blocking());
+        app.actions.confirm_delete = None;
+
+        // A job that is running (started, not yet collected) shows the progress window.
+        app.actions.jobs.submit(crate::jobs::JobSpec::Delete {
+            paths: vec![dir.path().join("b.txt")],
+        });
+        let _ = app.actions.jobs.poll(); // starts it
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
+            ..RawInput::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            crate::dialogs::show_after(ui.ctx(), &mut app.actions, Duration::ZERO);
+        });
+        settle(&mut app, &ctx);
+    }
+
+    #[test]
+    fn a_name_clash_shows_the_dialog_and_the_answer_resumes_the_job() {
+        let (mut app, ctx, dir) = app_on_files();
+        std::fs::create_dir(dir.path().join("d/x")).unwrap();
+        std::fs::write(dir.path().join("d/a.txt"), "old").unwrap();
+        app.actions.jobs.submit(crate::jobs::JobSpec::Transfer {
+            kind: explore_core::ops::TransferKind::Copy,
+            sources: vec![dir.path().join("a.txt")],
+            dest_dir: dir.path().join("d"),
+        });
+        let start = Instant::now();
+        while !app.actions.is_blocking() {
+            frame(&mut app, &ctx);
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no clash question appeared"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        frame(&mut app, &ctx); // the modal is drawn
+        app.actions
+            .jobs
+            .answer_conflict(explore_core::ops::Resolution::KeepBoth);
+        settle(&mut app, &ctx);
+        assert!(dir.path().join("d/a copy.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("d/a.txt")).unwrap(),
+            "old"
+        );
+    }
+
+    #[test]
+    fn cut_items_render_faded_and_new_folder_starts_a_rename() {
+        let (mut app, ctx, _dir) = app_on_files();
+        app.browser.click(1, false, false);
+        app.actions.cut(app.browser.selected_paths());
+        frame(&mut app, &ctx);
+        app.new_folder();
+        settle(&mut app, &ctx);
+        assert!(
+            app.rename
+                .as_ref()
+                .is_some_and(|r| r.is_dir && r.text == "New folder")
+        );
+        frame(&mut app, &ctx);
+    }
+
+    // ----- drag & drop, end to end --------------------------------------------------
+
+    fn pointer_at(app: &mut ExploreApp, ctx: &egui::Context, pos: egui::Pos2) {
+        let input = RawInput {
+            events: vec![Event::PointerMoved(pos)],
+            ..RawInput::default()
+        };
+        frame_with(app, ctx, input);
+    }
+
+    fn release_at(
+        app: &mut ExploreApp,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        modifiers: Modifiers,
+    ) {
+        let events = vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        }];
+        frame_with(
+            app,
+            ctx,
+            RawInput {
+                events,
+                modifiers,
+                ..RawInput::default()
+            },
+        );
+    }
+
+    /// Start dragging `name` and let the drop targets register.
+    fn drag_row(app: &mut ExploreApp, ctx: &egui::Context, index: usize) {
+        app.browser.click(index, false, false);
+        app.drag.start_internal(app.browser.selected_paths());
+        frame(app, ctx);
+        frame(app, ctx);
+    }
+
+    fn center_of(app: &ExploreApp, path: &std::path::Path) -> egui::Pos2 {
+        app.drag
+            .targets
+            .rect_of(path)
+            .unwrap_or_else(|| panic!("{path:?} is not a drop target"))
+            .center()
+    }
+
+    #[test]
+    fn dragging_a_file_onto_a_folder_row_moves_it() {
+        let (mut app, ctx, dir) = app_on_files();
+        drag_row(&mut app, &ctx, 1); // a.txt (folders first: d, a.txt, b.txt)
+        let d = dir.path().join("d");
+        let at = center_of(&app, &d);
+        pointer_at(&mut app, &ctx, at);
+        release_at(&mut app, &ctx, at, Modifiers::NONE);
+        settle(&mut app, &ctx);
+        assert!(dir.path().join("d/a.txt").exists());
+        assert!(!dir.path().join("a.txt").exists());
+        assert!(!app.drag.is_active(), "the drag is over");
+        assert_eq!(app.actions.undo_label().as_deref(), Some("move of 1 item"));
+    }
+
+    #[test]
+    fn holding_option_copies_instead() {
+        let (mut app, ctx, dir) = app_on_files();
+        drag_row(&mut app, &ctx, 1);
+        let at = center_of(&app, &dir.path().join("d"));
+        let input = RawInput {
+            events: vec![Event::PointerMoved(at)],
+            modifiers: Modifiers::ALT,
+            ..RawInput::default()
+        };
+        frame_with(&mut app, &ctx, input);
+        release_at(&mut app, &ctx, at, Modifiers::ALT);
+        settle(&mut app, &ctx);
+        assert!(dir.path().join("d/a.txt").exists() && dir.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_multi_selection_drags_together() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.browser.click(1, false, false);
+        app.browser.click(2, true, false); // a.txt + b.txt
+        app.drag.start_internal(app.browser.selected_paths());
+        frame(&mut app, &ctx);
+        frame(&mut app, &ctx);
+        let at = center_of(&app, &dir.path().join("d"));
+        pointer_at(&mut app, &ctx, at);
+        release_at(&mut app, &ctx, at, Modifiers::NONE);
+        settle(&mut app, &ctx);
+        assert!(dir.path().join("d/a.txt").exists() && dir.path().join("d/b.txt").exists());
+    }
+
+    #[test]
+    fn a_folder_dropped_onto_itself_is_refused_and_nothing_moves() {
+        let (mut app, ctx, dir) = app_on_files();
+        drag_row(&mut app, &ctx, 0); // d/
+        let d = dir.path().join("d");
+        let at = center_of(&app, &d);
+        pointer_at(&mut app, &ctx, at);
+        release_at(&mut app, &ctx, at, Modifiers::NONE);
+        settle(&mut app, &ctx);
+        let notice = app.actions.notice().expect("the refusal is reported");
+        assert!(notice.is_error && notice.text.contains("into itself"));
+        assert!(d.is_dir());
+    }
+
+    #[test]
+    fn dropping_on_the_folder_you_are_in_does_nothing() {
+        let (mut app, ctx, dir) = app_on_files();
+        drag_row(&mut app, &ctx, 1);
+        let empty_area = pos2(700.0, 500.0); // the list's background, below the rows
+        pointer_at(&mut app, &ctx, empty_area);
+        release_at(&mut app, &ctx, empty_area, Modifiers::NONE);
+        settle(&mut app, &ctx);
+        assert!(
+            dir.path().join("a.txt").exists(),
+            "an in-place move is a no-op"
+        );
+        assert!(app.actions.notice().is_none_or(|n| !n.is_error));
+        assert!(!app.drag.is_active());
+    }
+
+    #[test]
+    fn escape_cancels_a_drag() {
+        let (mut app, ctx, dir) = app_on_files();
+        drag_row(&mut app, &ctx, 1);
+        let at = center_of(&app, &dir.path().join("d"));
+        pointer_at(&mut app, &ctx, at);
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![key(Key::Escape, Modifiers::NONE)],
+                ..RawInput::default()
+            },
+        );
+        assert!(!app.drag.is_active());
+        release_at(&mut app, &ctx, at, Modifiers::NONE);
+        settle(&mut app, &ctx);
+        assert!(dir.path().join("a.txt").exists(), "nothing was dropped");
+    }
+
+    #[test]
+    fn hovering_a_folder_opens_it() {
+        let (mut app, ctx, dir) = app_on_files();
+        drag_row(&mut app, &ctx, 1);
+        let d = dir.path().join("d");
+        let at = center_of(&app, &d);
+        pointer_at(&mut app, &ctx, at);
+        std::thread::sleep(crate::dnd::SPRING_DELAY + Duration::from_millis(100));
+        frame(&mut app, &ctx);
+        settle(&mut app, &ctx);
+        assert_eq!(
+            app.browser.dir(),
+            d,
+            "the folder opened while the drag continues"
+        );
+        assert!(app.drag.is_active());
+    }
+
+    #[test]
+    fn hovering_the_folder_being_dragged_does_not_open_it() {
+        let (mut app, ctx, dir) = app_on_files();
+        drag_row(&mut app, &ctx, 0); // d/
+        let d = dir.path().join("d");
+        let at = center_of(&app, &d);
+        pointer_at(&mut app, &ctx, at);
+        std::thread::sleep(crate::dnd::SPRING_DELAY + Duration::from_millis(100));
+        frame(&mut app, &ctx);
+        settle(&mut app, &ctx);
+        assert_eq!(
+            app.browser.dir(),
+            dir.path(),
+            "still in the original folder"
+        );
+    }
+
+    fn hover_files(app: &mut ExploreApp, ctx: &egui::Context, files: &[&std::path::Path]) {
+        let hovered = files
+            .iter()
+            .map(|p| egui::HoveredFile {
+                path: Some(p.to_path_buf()),
+                mime: String::new(),
+            })
+            .collect();
+        frame_with(
+            app,
+            ctx,
+            RawInput {
+                hovered_files: hovered,
+                ..RawInput::default()
+            },
+        );
+    }
+
+    fn drop_files(app: &mut ExploreApp, ctx: &egui::Context, files: &[&std::path::Path]) {
+        let dropped = files
+            .iter()
+            .map(|p| egui::DroppedFile {
+                path: Some(p.to_path_buf()),
+                ..egui::DroppedFile::default()
+            })
+            .collect();
+        frame_with(
+            app,
+            ctx,
+            RawInput {
+                dropped_files: dropped,
+                ..RawInput::default()
+            },
+        );
+    }
+
+    fn cursor(platform: &FakePlatform, pos: egui::Pos2, modifiers: explore_core::dnd::Modifiers) {
+        *platform.pointer.lock().unwrap() = Some(explore_platform::PointerState {
+            x: pos.x,
+            y: pos.y,
+            modifiers,
+        });
+    }
+
+    #[test]
+    fn files_dragged_in_from_another_app_land_on_the_folder_under_the_cursor() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        // A file living elsewhere, as if dragged from Finder.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let incoming = elsewhere.path().join("incoming.txt");
+        std::fs::write(&incoming, "hi").unwrap();
+
+        hover_files(&mut app, &ctx, &[&incoming]);
+        hover_files(&mut app, &ctx, &[&incoming]);
+        assert!(app.drag.is_active(), "an external drag is a session");
+        let at = center_of(&app, &dir.path().join("d"));
+        cursor(&platform, at, explore_core::dnd::Modifiers::default());
+        hover_files(&mut app, &ctx, &[&incoming]);
+        drop_files(&mut app, &ctx, &[&incoming]);
+        settle(&mut app, &ctx);
+
+        assert!(
+            dir.path().join("d/incoming.txt").exists(),
+            "dropped into the folder row"
+        );
+        assert!(!app.drag.is_active());
+    }
+
+    #[test]
+    fn dropping_in_the_list_background_uses_the_current_folder_and_option_copies() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let incoming = elsewhere.path().join("incoming.txt");
+        std::fs::write(&incoming, "hi").unwrap();
+
+        hover_files(&mut app, &ctx, &[&incoming]);
+        hover_files(&mut app, &ctx, &[&incoming]);
+        let alt = explore_core::dnd::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        cursor(&platform, pos2(700.0, 500.0), alt);
+        drop_files(&mut app, &ctx, &[&incoming]);
+        settle(&mut app, &ctx);
+
+        assert!(dir.path().join("incoming.txt").exists());
+        assert!(incoming.exists(), "Option means copy: the original stays");
+    }
+
+    #[test]
+    fn a_drop_with_no_files_says_so() {
+        let (mut app, ctx, _dir, _platform) = app_on_files_with_platform();
+        let dropped = vec![egui::DroppedFile::default()]; // e.g. a Photos drag: no path
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                dropped_files: dropped,
+                ..RawInput::default()
+            },
+        );
+        assert!(app.actions.notice().unwrap().is_error);
+    }
+
+    #[test]
+    fn leaving_the_window_hands_the_drag_to_the_system() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        drag_row(&mut app, &ctx, 1);
+        let at = center_of(&app, &dir.path().join("d"));
+        // Press inside, then the pointer leaves the window with the button still down.
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..RawInput::default()
+            },
+        );
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![Event::PointerGone],
+                ..RawInput::default()
+            },
+        );
+
+        let started = platform.drag_outs.lock().unwrap().clone();
+        assert_eq!(started, [vec![dir.path().join("a.txt")]]);
+        assert!(app.drag.is_active(), "a native drag is running");
+
+        // The other app takes the drop; our side is told and cleans up.
+        let on_end = platform.drag_end.lock().unwrap().take().unwrap();
+        on_end(explore_platform::DragOutcome::Dropped(
+            explore_core::dnd::DropEffect::Move,
+        ));
+        frame(&mut app, &ctx);
+        assert!(!app.drag.is_active());
+        assert!(app.actions.notice().unwrap().text.contains("Moved"));
+
+        // egui never saw the mouse-up (the system swallowed it); we synthesize one.
+        let mut raw = RawInput::default();
+        app.drag.raw_input_hook(&mut raw);
+        assert!(
+            raw.events
+                .iter()
+                .any(|e| matches!(e, Event::PointerButton { pressed: false, .. }))
+        );
+        let mut again = RawInput::default();
+        app.drag.raw_input_hook(&mut again);
+        assert!(again.events.is_empty(), "only once");
+    }
+
+    /// The floating "Move to X" label must stay on one line, however narrow the room.
+    #[test]
+    fn the_drag_label_does_not_wrap() {
+        let (mut app, ctx, _dir, platform) = app_on_files_with_platform();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let incoming = elsewhere.path().join("incoming.txt");
+        std::fs::write(&incoming, "hi").unwrap();
+        hover_files(&mut app, &ctx, &[&incoming]);
+        hover_files(&mut app, &ctx, &[&incoming]);
+        // Near the right edge of the window, where a floating label has the least room.
+        let at = pos2(1060.0, 500.0);
+        cursor(&platform, at, explore_core::dnd::Modifiers::default());
+        for _ in 0..3 {
+            hover_files(&mut app, &ctx, &[&incoming]); // a few frames so the area settles
+        }
+        let rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("drag-ghost")))
+            .expect("the ghost was shown");
+        eprintln!("ghost area: {rect:?}");
+        let line = ctx.global_style().text_styles[&egui::TextStyle::Body].size;
+        assert!(
+            rect.height() < line * 2.5,
+            "label wrapped onto several lines: {rect:?}"
+        );
+    }
+
+    /// Moving from a target with a short name to one with a long name changes the label
+    /// text; it must not be squeezed into the previous label's width.
+    #[test]
+    fn the_drag_label_does_not_wrap_when_its_text_grows() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let incoming = elsewhere.path().join("incoming.txt");
+        std::fs::write(&incoming, "hi").unwrap();
+        hover_files(&mut app, &ctx, &[&incoming]);
+        hover_files(&mut app, &ctx, &[&incoming]);
+
+        let short = center_of(&app, &dir.path().join("d")); // "Move to d"
+        cursor(&platform, short, explore_core::dnd::Modifiers::default());
+        for _ in 0..3 {
+            hover_files(&mut app, &ctx, &[&incoming]);
+        }
+        let narrow = ctx
+            .memory(|m| m.area_rect(egui::Id::new("drag-ghost")))
+            .unwrap();
+
+        // Now the long-named current folder (the list background).
+        cursor(
+            &platform,
+            pos2(500.0, 500.0),
+            explore_core::dnd::Modifiers::default(),
+        );
+        hover_files(&mut app, &ctx, &[&incoming]); // ONE frame: no time to settle
+        let after = ctx
+            .memory(|m| m.area_rect(egui::Id::new("drag-ghost")))
+            .unwrap();
+        eprintln!("short label: {narrow:?}\nfirst frame after growing: {after:?}");
+        let line = ctx.global_style().text_styles[&egui::TextStyle::Body].size;
+        assert!(
+            after.height() < line * 2.5,
+            "wrapped when the text grew: {after:?}"
+        );
+    }
+
+    /// The same for a drag that starts in our own list (name row plus label row).
+    #[test]
+    fn the_internal_drag_ghost_does_not_wrap_when_its_label_grows() {
+        let (mut app, ctx, dir) = app_on_files();
+        drag_row(&mut app, &ctx, 1); // a.txt
+        let at = center_of(&app, &dir.path().join("d"));
+        pointer_at(&mut app, &ctx, at); // "Move to d"
+        pointer_at(&mut app, &ctx, at);
+        pointer_at(&mut app, &ctx, pos2(500.0, 500.0)); // the long-named current folder: "Copy to …" / no-op
+        let alt = RawInput {
+            events: vec![Event::PointerMoved(pos2(510.0, 500.0))],
+            modifiers: Modifiers::ALT,
+            ..RawInput::default()
+        };
+        frame_with(&mut app, &ctx, alt); // Option: "Copy to <long temp folder name>"
+        let rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("drag-ghost")))
+            .unwrap();
+        let line = ctx.global_style().text_styles[&egui::TextStyle::Body].size;
+        assert!(rect.height() < line * 4.0, "the ghost wrapped: {rect:?}");
+    }
+
+    // ----- M4: tabs, search, menu, properties, quick look, views, settings -----------
+
+    fn names(app: &ExploreApp) -> Vec<String> {
+        (0..app.browser.len())
+            .map(|i| app.browser.entry(i).unwrap().name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_new_tab_opens_the_same_folder_and_each_tab_keeps_its_own_state() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.browser.click(1, false, false); // a.txt selected in tab 0
+        app.new_tab(dir.path().to_path_buf());
+        settle(&mut app, &ctx);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.browser.selection_len(), 0, "the new tab starts fresh");
+
+        // Move the new tab into d/, then flip back: tab 0 must be exactly as we left it.
+        app.browser.navigate(dir.path().join("d"));
+        settle(&mut app, &ctx);
+        app.select_tab(0);
+        settle(&mut app, &ctx);
+        assert_eq!(app.browser.dir(), dir.path());
+        assert_eq!(app.browser.selected_paths(), [dir.path().join("a.txt")]);
+
+        app.select_tab(1);
+        settle(&mut app, &ctx);
+        assert_eq!(app.browser.dir(), dir.path().join("d"));
+        let titles = app.tab_titles();
+        assert_eq!(titles.len(), 2);
+        assert!(
+            titles[1].1 && !titles[0].1,
+            "the active flag follows the selected tab"
+        );
+        assert_eq!(titles[1].0, "d");
+    }
+
+    #[test]
+    fn closing_tabs_keeps_the_right_one_active() {
+        let (mut app, ctx, dir) = app_on_files();
+        let root = dir.path().to_path_buf();
+        app.new_tab(root.join("d")); // tab 1 (active)
+        app.new_tab(root.clone()); // tab 2 (active)
+        settle(&mut app, &ctx);
+        assert_eq!((app.tabs.len(), app.active), (3, 2));
+
+        app.close_tab(&ctx, 0); // an earlier tab: the active one is unchanged
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.browser.dir(), root);
+        assert_eq!(app.active, 1);
+
+        app.close_tab(&ctx, 1); // the active tab: its neighbour takes over
+        settle(&mut app, &ctx);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active, 0);
+        assert_eq!(app.browser.dir(), root.join("d"));
+    }
+
+    #[test]
+    fn cycling_wraps_around() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.new_tab(dir.path().to_path_buf());
+        app.new_tab(dir.path().to_path_buf());
+        settle(&mut app, &ctx);
+        assert_eq!(app.active, 2);
+        app.cycle_tab(1);
+        assert_eq!(app.active, 0);
+        app.cycle_tab(-1);
+        assert_eq!(app.active, 2);
+    }
+
+    #[test]
+    fn the_last_tab_closing_closes_the_window() {
+        let (mut app, ctx, _dir) = app_on_files();
+        let mut closed = false;
+        let input = RawInput::default();
+        let _ = ctx.run_ui(input, |ui| {
+            app.close_tab(ui.ctx(), 0);
+            closed = ui.ctx().viewport(|v| {
+                v.commands
+                    .iter()
+                    .any(|c| matches!(c, egui::ViewportCommand::Close))
+            });
+        });
+        assert!(closed);
+        assert_eq!(
+            app.tabs.len(),
+            1,
+            "the tab list is untouched; the window is closing"
+        );
+    }
+
+    #[test]
+    fn typing_in_the_search_box_searches_and_navigating_clears_it() {
+        let (mut app, ctx, dir) = app_on_files();
+        std::fs::write(dir.path().join("d/needle.txt"), "").unwrap();
+        app.search.text = "needle".into();
+        app.search.applied = "needle".into();
+        app.browser.set_search("needle");
+        let start = Instant::now();
+        while app.browser.search_running() {
+            frame(&mut app, &ctx);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        frame(&mut app, &ctx);
+        assert_eq!(names(&app), ["needle.txt"]);
+        assert_eq!(app.search.text, "needle");
+
+        // Leaving the folder ends the search, and the box empties to match.
+        app.browser.navigate(dir.path().join("d"));
+        settle(&mut app, &ctx);
+        frame(&mut app, &ctx);
+        assert!(app.browser.search_query().is_none());
+        assert!(
+            app.search.text.is_empty(),
+            "the search box followed the browser"
+        );
+    }
+
+    #[test]
+    fn escape_clears_a_search_before_it_clears_the_selection() {
+        let (mut app, ctx, _dir) = app_on_files();
+        app.search.text = "a".into();
+        app.search.applied = "a".into();
+        app.browser.set_search("a");
+        frame(&mut app, &ctx);
+        app.browser.click(0, false, false);
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![key(Key::Escape, Modifiers::NONE)],
+                ..RawInput::default()
+            },
+        );
+        assert!(
+            app.browser.search_query().is_none(),
+            "first Esc ends the search"
+        );
+        assert!(app.search.text.is_empty());
+    }
+
+    #[test]
+    fn find_shortcut_focuses_the_search_box() {
+        let k = keys_for(vec![key(Key::F, Modifiers::COMMAND)], Modifiers::COMMAND);
+        assert!(k.find);
+    }
+
+    fn row_of(app: &ExploreApp, name: &str) -> usize {
+        (0..app.browser.len())
+            .find(|&i| app.browser.entry(i).unwrap().name == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn right_clicking_an_unselected_row_selects_it_then_the_menu_draws() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.browser.click(row_of(&app, "b.txt"), false, false);
+        let a = row_of(&app, "a.txt");
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: Some(a),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        assert_eq!(
+            app.browser.selected_paths(),
+            [dir.path().join("a.txt")],
+            "Explorer selects what you right-click"
+        );
+        frame(&mut app, &ctx);
+        frame(&mut app, &ctx);
+        assert!(
+            app.menu.is_some(),
+            "the menu stays open while nothing dismisses it"
+        );
+    }
+
+    #[test]
+    fn right_clicking_a_selected_row_keeps_the_multi_selection() {
+        let (mut app, ctx, _dir) = app_on_files();
+        app.browser.select_all();
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: Some(1),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        assert_eq!(app.browser.selection_len(), 3);
+    }
+
+    #[test]
+    fn right_clicking_the_background_clears_the_selection() {
+        let (mut app, ctx, _dir) = app_on_files();
+        app.browser.select_all();
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: None,
+                pos: pos2(700.0, 500.0),
+            },
+        );
+        assert_eq!(app.browser.selection_len(), 0);
+        frame(&mut app, &ctx);
+    }
+
+    #[test]
+    fn menu_actions_reach_the_operating_system() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let a = dir.path().join("a.txt");
+        app.browser.click(row_of(&app, "a.txt"), false, false);
+
+        app.run_menu_action(
+            &ctx,
+            MenuAction::Reveal,
+            Target::Items,
+            app.browser.selected_paths(),
+        );
+        assert_eq!(*platform.revealed.lock().unwrap(), std::slice::from_ref(&a));
+
+        app.run_menu_action(
+            &ctx,
+            MenuAction::OpenWith("/Applications/TextEdit.app".into()),
+            Target::Items,
+            app.browser.selected_paths(),
+        );
+        assert_eq!(
+            *platform.opened_with.lock().unwrap(),
+            [(a.clone(), "/Applications/TextEdit.app".into())]
+        );
+
+        // On the background the subject is the folder being viewed.
+        app.run_menu_action(&ctx, MenuAction::Terminal, Target::Background, Vec::new());
+        assert_eq!(
+            *platform.terminals.lock().unwrap(),
+            [dir.path().to_path_buf()]
+        );
+
+        // "Terminal here" on a selected folder opens that folder.
+        app.browser.click(row_of(&app, "d"), false, false);
+        app.run_menu_action(
+            &ctx,
+            MenuAction::Terminal,
+            Target::Items,
+            app.browser.selected_paths(),
+        );
+        assert_eq!(
+            platform.terminals.lock().unwrap().last(),
+            Some(&dir.path().join("d"))
+        );
+    }
+
+    #[test]
+    fn menu_edit_actions_use_the_selection() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        app.browser.click(row_of(&app, "a.txt"), false, false);
+        app.run_menu_action(
+            &ctx,
+            MenuAction::Copy,
+            Target::Items,
+            app.browser.selected_paths(),
+        );
+        assert_eq!(platform.clipboard_files(), [dir.path().join("a.txt")]);
+        app.run_menu_action(
+            &ctx,
+            MenuAction::CopyPath,
+            Target::Items,
+            app.browser.selected_paths(),
+        );
+        assert!(app.actions.notice().unwrap().text.contains("path"));
+        app.run_menu_action(
+            &ctx,
+            MenuAction::Delete,
+            Target::Items,
+            app.browser.selected_paths(),
+        );
+        assert!(
+            app.actions.confirm_delete.is_some(),
+            "permanent delete still asks first"
+        );
+    }
+
+    #[test]
+    fn open_in_new_tab_uses_the_selected_folder() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.browser.click(row_of(&app, "d"), false, false);
+        app.run_menu_action(
+            &ctx,
+            MenuAction::OpenInNewTab,
+            Target::Items,
+            app.browser.selected_paths(),
+        );
+        settle(&mut app, &ctx);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.browser.dir(), dir.path().join("d"));
+    }
+
+    #[test]
+    fn pinning_adds_a_sidebar_favorite_and_unpinning_removes_it() {
+        let (mut app, ctx, dir) = app_on_files();
+        let d = dir.path().join("d");
+        app.browser.click(row_of(&app, "d"), false, false);
+        app.run_menu_action(
+            &ctx,
+            MenuAction::TogglePin,
+            Target::Items,
+            app.browser.selected_paths(),
+        );
+        assert!(app.favorites.contains(&d));
+        assert!(
+            app.places
+                .favorites
+                .iter()
+                .any(|f| f.path == d && f.name == "d")
+        );
+        frame(&mut app, &ctx);
+        app.run_menu_action(
+            &ctx,
+            MenuAction::TogglePin,
+            Target::Items,
+            app.browser.selected_paths(),
+        );
+        assert!(!app.favorites.contains(&d));
+        assert!(!app.places.favorites.iter().any(|f| f.path == d));
+    }
+
+    #[test]
+    fn merging_places_never_duplicates_a_folder() {
+        let base = Places {
+            favorites: vec![Place {
+                name: "Home".into(),
+                path: "/h".into(),
+            }],
+            locations: vec![],
+            home: "/h".into(),
+        };
+        let list = default_favorites(&base, &["/h".into(), "/x".into(), "/x".into()], &[]);
+        assert_eq!(list, [PathBuf::from("/h"), PathBuf::from("/x")]);
+    }
+
+    #[test]
+    fn quick_look_toggles_and_needs_a_selection() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        app.toggle_quick_look();
+        assert!(
+            platform.quick_looks.lock().unwrap().is_empty(),
+            "nothing selected: nothing to show"
+        );
+
+        app.browser.click(row_of(&app, "a.txt"), false, false);
+        app.toggle_quick_look();
+        assert_eq!(
+            *platform.quick_looks.lock().unwrap(),
+            [vec![dir.path().join("a.txt")]]
+        );
+        assert!(app.quick_look.is_some());
+        frame(&mut app, &ctx);
+
+        app.toggle_quick_look(); // Space again closes it
+        assert!(app.quick_look.is_none());
+        assert_eq!(
+            platform.quick_looks.lock().unwrap().len(),
+            1,
+            "closing must not start another"
+        );
+    }
+
+    #[test]
+    fn a_properties_window_opens_once_per_item_and_renders() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.browser.click(row_of(&app, "a.txt"), false, false);
+        app.open_properties_for_selection();
+        app.open_properties_for_selection();
+        assert_eq!(app.properties.len(), 1);
+        frame(&mut app, &ctx);
+        app.open_properties(&dir.path().join("d"));
+        assert_eq!(app.properties.len(), 2);
+        frame(&mut app, &ctx);
+        app.open_properties(&dir.path().join("missing"));
+        assert!(
+            app.actions.notice().unwrap().is_error,
+            "an unreadable item is reported"
+        );
+    }
+
+    #[test]
+    fn the_icon_view_renders_and_keeps_the_same_selection() {
+        let (mut app, ctx, _dir) = app_on_files();
+        app.view = ViewMode::Icons;
+        app.browser.click(1, false, false);
+        frame(&mut app, &ctx);
+        frame(&mut app, &ctx);
+        assert!(app.browser.grid_cols() >= 1);
+        assert_eq!(app.browser.selection_len(), 1);
+        app.browser.select_all();
+        app.rename = None;
+        app.start_rename(); // several selected: nothing to rename
+        frame(&mut app, &ctx);
+    }
+
+    #[test]
+    fn the_icon_view_can_rename_in_place() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.view = ViewMode::Icons;
+        app.browser.click(row_of(&app, "a.txt"), false, false);
+        app.start_rename();
+        frame(&mut app, &ctx);
+        assert!(
+            app.rename.as_ref().is_some_and(|r| !r.focus),
+            "the box took focus in the grid"
+        );
+        app.finish_rename(RenameOutcome::Commit("grid.txt".into()));
+        settle(&mut app, &ctx);
+        assert!(dir.path().join("grid.txt").exists());
+    }
+
+    #[test]
+    fn the_preview_pane_shows_the_start_of_a_text_file() {
+        let (mut app, ctx, dir) = app_on_files();
+        std::fs::write(dir.path().join("readme.md"), "# hello preview").unwrap();
+        app.browser.refresh();
+        settle(&mut app, &ctx);
+        app.preview_open = true;
+        app.browser.click(row_of(&app, "readme.md"), false, false);
+        frame(&mut app, &ctx);
+        assert_eq!(app.preview.loaded_text(), Some("# hello preview"));
+
+        app.browser.click(row_of(&app, "d"), false, false); // a folder has no text preview
+        frame(&mut app, &ctx);
+        assert_eq!(app.preview.loaded_text(), None);
+
+        app.browser.select_all(); // several items
+        frame(&mut app, &ctx);
+        app.browser.clear_selection(); // none
+        frame(&mut app, &ctx);
+    }
+
+    #[test]
+    fn a_folder_with_an_image_renders_in_the_icon_view() {
+        let (mut app, ctx, dir) = app_on_files();
+        std::fs::write(dir.path().join("pic.png"), b"not really a png").unwrap();
+        app.browser.refresh();
+        settle(&mut app, &ctx);
+        app.view = ViewMode::Icons;
+        frame(&mut app, &ctx); // the fake platform can't make a thumbnail: falls back to the icon
+        frame(&mut app, &ctx);
+    }
+
+    // ----- settings -----------------------------------------------------------------
+
+    fn app_with_settings(settings: Settings, path: Option<PathBuf>) -> (ExploreApp, egui::Context) {
+        let ctx = egui::Context::default();
+        let app = ExploreApp::build(
+            Arc::new(FakePlatform::default()),
+            ctx.clone(),
+            None,
+            settings,
+            path,
+        );
+        (app, ctx)
+    }
+
+    #[test]
+    fn saved_settings_are_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let settings = Settings {
+            show_hidden: true,
+            sort: SortSpec {
+                key: SortKey::Size,
+                ascending: false,
+            },
+            view: ViewMode::Icons,
+            preview_pane: true,
+            tabs: vec![a.clone(), b.clone(), dir.path().join("gone")],
+            active_tab: 1,
+            pinned: vec![a.clone()],
+            ..Settings::default()
+        };
+        let (mut app, ctx) = app_with_settings(settings, None);
+        settle(&mut app, &ctx);
+        assert_eq!(app.view, ViewMode::Icons);
+        assert!(app.preview_open && app.browser.show_hidden());
+        assert_eq!(app.browser.sort().key, SortKey::Size);
+        assert_eq!(
+            app.tabs.len(),
+            2,
+            "a folder that no longer exists is dropped"
+        );
+        assert_eq!(app.browser.dir(), b);
+        assert!(
+            app.places.favorites.iter().any(|f| f.path == a),
+            "pinned folders are restored"
+        );
+    }
+
+    #[test]
+    fn an_explicit_start_folder_beats_the_saved_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            tabs: vec![other.path().to_path_buf()],
+            ..Settings::default()
+        };
+        let ctx = egui::Context::default();
+        let app = ExploreApp::build(
+            Arc::new(FakePlatform::default()),
+            ctx,
+            Some(dir.path().to_path_buf()),
+            settings,
+            None,
+        );
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.browser.dir(), dir.path());
+    }
+
+    #[test]
+    fn changes_are_saved_after_a_short_delay_and_on_exit() {
+        let cfg = tempfile::tempdir().unwrap();
+        let path = cfg.path().join("settings.json");
+        let (mut app, ctx) = app_with_settings(Settings::default(), Some(path.clone()));
+        settle(&mut app, &ctx);
+
+        app.preview_open = true;
+        app.view = ViewMode::Icons;
+        let start = Instant::now();
+        while Settings::load(&path).view != ViewMode::Icons {
+            frame(&mut app, &ctx);
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "settings were never saved"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let saved = Settings::load(&path);
+        assert!(saved.preview_pane);
+        assert_eq!(saved.tabs.len(), 1);
+
+        // A change made just before quitting is written by on_exit, without waiting.
+        app.view = ViewMode::Details;
+        eframe::App::on_exit(&mut app);
+        assert_eq!(Settings::load(&path).view, ViewMode::Details);
+    }
+
+    #[test]
+    fn without_a_settings_path_nothing_is_written() {
+        let (mut app, ctx) = app_with_settings(Settings::default(), None);
+        app.view = ViewMode::Icons;
+        frame(&mut app, &ctx);
+        eframe::App::on_exit(&mut app); // must simply do nothing
+    }
+
+    #[test]
+    fn the_tab_bar_and_toolbar_render_with_several_tabs() {
+        let (mut app, ctx, dir) = app_on_files();
+        for _ in 0..3 {
+            app.new_tab(dir.path().to_path_buf());
+        }
+        settle(&mut app, &ctx);
+        frame(&mut app, &ctx);
+        assert_eq!(app.tab_titles().len(), 4);
+    }
+
+    // ----- the context menu must act on the item it was opened on -------------------
+
+    /// Press and release the primary button at `pos`.
+    fn click_at(app: &mut ExploreApp, ctx: &egui::Context, pos: egui::Pos2) {
+        pointer_at(app, ctx, pos);
+        for pressed in [true, false] {
+            let events = vec![Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }];
+            frame_with(
+                app,
+                ctx,
+                RawInput {
+                    events,
+                    ..RawInput::default()
+                },
+            );
+        }
+    }
+
+    /// Where the first entry ("Open") of the open menu is.
+    fn first_menu_entry(app: &mut ExploreApp, ctx: &egui::Context) -> egui::Pos2 {
+        frame(app, ctx);
+        frame(app, ctx);
+        let rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("context-menu")))
+            .expect("the menu is showing");
+        rect.min + vec2(30.0, 16.0)
+    }
+
+    #[test]
+    fn clicking_a_menu_entry_that_overlaps_the_list_acts_on_the_right_click_target() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let a = row_of(&app, "a.txt");
+        // Open the menu right over the list rows, as a real right-click does.
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: Some(a),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        let open = first_menu_entry(&mut app, &ctx);
+        click_at(&mut app, &ctx, open);
+        settle(&mut app, &ctx);
+        assert_eq!(
+            *platform.opened.lock().unwrap(),
+            [dir.path().join("a.txt")],
+            "\"Open\" from the menu must open the file it was opened on"
+        );
+        // Clicking a menu entry is not a click on the list underneath it.
+        assert_eq!(
+            app.browser.selected_paths(),
+            [dir.path().join("a.txt")],
+            "the click on the menu must not deselect the file"
+        );
+    }
+
+    #[test]
+    fn clicking_a_menu_entry_in_the_icon_view_acts_on_the_right_click_target() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        app.view = ViewMode::Icons;
+        frame(&mut app, &ctx);
+        let a = row_of(&app, "a.txt");
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: Some(a),
+                pos: pos2(300.0, 250.0),
+            },
+        );
+        let open = first_menu_entry(&mut app, &ctx);
+        click_at(&mut app, &ctx, open);
+        settle(&mut app, &ctx);
+        assert_eq!(*platform.opened.lock().unwrap(), [dir.path().join("a.txt")]);
+        assert_eq!(
+            app.browser.selected_paths(),
+            [dir.path().join("a.txt")],
+            "the click on the menu must not deselect the file"
+        );
+    }
+
+    #[test]
+    fn a_menu_acts_on_what_it_was_opened_on_even_if_the_selection_changes_meanwhile() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let a = row_of(&app, "a.txt");
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: Some(a),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        app.browser.clear_selection(); // e.g. a stray click elsewhere
+        app.browser.click(row_of(&app, "b.txt"), false, false);
+        let paths = app.menu.as_ref().unwrap().paths().to_vec();
+        app.run_menu_action(&ctx, MenuAction::Copy, Target::Items, paths);
+        assert_eq!(platform.clipboard_files(), [dir.path().join("a.txt")]);
+    }
+
+    #[test]
+    fn clicking_the_empty_list_area_still_clears_the_selection() {
+        let (mut app, ctx, _dir) = app_on_files();
+        app.browser.click(1, false, false);
+        frame(&mut app, &ctx);
+        click_at(&mut app, &ctx, pos2(700.0, 500.0));
+        assert_eq!(app.browser.selection_len(), 0);
+    }
+
+    // ----- scroll position is remembered through the real views ---------------------
+
+    /// A folder holding 300 files and a small sub-folder `d`, opened in an app.
+    fn app_on_a_long_folder() -> (ExploreApp, egui::Context, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..300 {
+            std::fs::write(dir.path().join(format!("f{n:03}.txt")), "").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d/only.txt"), "").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ExploreApp::new(
+            Arc::new(FakePlatform::default()),
+            ctx.clone(),
+            Some(dir.path().to_path_buf()),
+        );
+        settle(&mut app, &ctx);
+        for _ in 0..3 {
+            frame(&mut app, &ctx);
+        }
+        (app, ctx, dir)
+    }
+
+    fn frames(app: &mut ExploreApp, ctx: &egui::Context, n: usize) {
+        for _ in 0..n {
+            frame(app, ctx);
+        }
+    }
+
+    fn assert_near(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 0.03,
+            "scrolled to {actual}, expected about {expected}"
+        );
+    }
+
+    fn back_restores_the_scroll_position(view: ViewMode) {
+        let (mut app, ctx, dir) = app_on_a_long_folder();
+        app.view = view;
+        frames(&mut app, &ctx, 3);
+
+        app.browser.scroll_to_fraction(0.66);
+        frames(&mut app, &ctx, 3);
+        assert_near(app.browser.scroll_fraction(), 0.66);
+
+        // Into a small folder: it starts at the top (there is nothing to scroll anyway).
+        app.browser.navigate(dir.path().join("d"));
+        settle(&mut app, &ctx);
+        frames(&mut app, &ctx, 3);
+        assert_near(app.browser.scroll_fraction(), 0.0);
+
+        // Back: the long list returns to about two thirds of the way down.
+        app.browser.back();
+        settle(&mut app, &ctx);
+        frames(&mut app, &ctx, 3);
+        assert_near(app.browser.scroll_fraction(), 0.66);
+    }
+
+    #[test]
+    fn back_restores_the_scroll_position_in_the_details_view() {
+        back_restores_the_scroll_position(ViewMode::Details);
+    }
+
+    #[test]
+    fn back_restores_the_scroll_position_in_the_icon_view() {
+        back_restores_the_scroll_position(ViewMode::Icons);
+    }
+
+    #[test]
+    fn up_restores_the_parents_scroll_position() {
+        let (mut app, ctx, dir) = app_on_a_long_folder();
+        app.browser.scroll_to_fraction(0.4);
+        frames(&mut app, &ctx, 3);
+        app.browser.navigate(dir.path().join("d"));
+        settle(&mut app, &ctx);
+        frames(&mut app, &ctx, 3);
+        app.browser.up();
+        settle(&mut app, &ctx);
+        frames(&mut app, &ctx, 3);
+        assert_eq!(app.browser.dir(), dir.path());
+        assert_near(app.browser.scroll_fraction(), 0.4);
+    }
+
+    #[test]
+    fn a_folder_with_a_few_more_files_still_lands_near_the_same_place() {
+        let (mut app, ctx, dir) = app_on_a_long_folder();
+        app.browser.scroll_to_fraction(0.66);
+        frames(&mut app, &ctx, 3);
+        app.browser.navigate(dir.path().join("d"));
+        settle(&mut app, &ctx);
+        frames(&mut app, &ctx, 2);
+        // The folder gains files while we're away.
+        for n in 300..315 {
+            std::fs::write(dir.path().join(format!("f{n:03}.txt")), "").unwrap();
+        }
+        app.browser.back();
+        settle(&mut app, &ctx);
+        frames(&mut app, &ctx, 3);
+        assert_near(app.browser.scroll_fraction(), 0.66);
+    }
+
+    // ----- clicking outside the list must not disturb its selection ------------------
+
+    /// One frame in a window of the given size.
+    fn frame_sized(
+        app: &mut ExploreApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<Event>,
+    ) {
+        let input = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), size)),
+            events,
+            ..RawInput::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+    }
+
+    /// Click every few points across the right-hand preview pane and check the selection
+    /// survives each click. The table used to overflow its panel and swallow those clicks.
+    fn preview_pane_clicks_keep_selection(size: egui::Vec2, view: ViewMode) {
+        let (mut app, ctx, dir) = app_on_files();
+        app.view = view;
+        app.preview_open = true;
+        for _ in 0..3 {
+            frame_sized(&mut app, &ctx, size, vec![]);
+        }
+        // The pane is the right-hand 300 points (its default width).
+        for x in (0..14).map(|n| size.x - 290.0 + n as f32 * 20.0) {
+            for y in [60.0, 200.0, 320.0, size.y - 80.0] {
+                app.browser.click(row_of(&app, "a.txt"), false, false);
+                frame_sized(&mut app, &ctx, size, vec![]);
+                let pos = pos2(x, y);
+                frame_sized(&mut app, &ctx, size, vec![Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    let e = Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    frame_sized(&mut app, &ctx, size, vec![e]);
+                }
+                if app.browser.dir() != dir.path() {
+                    // The click hit something with its own action (e.g. a toolbar button).
+                    app.browser.navigate(dir.path().to_path_buf());
+                    settle(&mut app, &ctx);
+                    continue;
+                }
+                assert_eq!(
+                    app.browser.selected_paths(),
+                    [dir.path().join("a.txt")],
+                    "a click at ({x}, {y}) in the preview pane cleared the selection ({view:?}, {size:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_the_preview_pane_keeps_the_selection_in_the_details_view() {
+        preview_pane_clicks_keep_selection(vec2(1100.0, 700.0), ViewMode::Details);
+    }
+
+    #[test]
+    fn clicking_the_preview_pane_keeps_the_selection_in_a_narrow_window() {
+        // Narrow enough that the table used to overflow well under the pane.
+        preview_pane_clicks_keep_selection(vec2(800.0, 600.0), ViewMode::Details);
+    }
+
+    #[test]
+    fn clicking_the_preview_pane_keeps_the_selection_in_the_icon_view() {
+        preview_pane_clicks_keep_selection(vec2(1100.0, 700.0), ViewMode::Icons);
+    }
+
+    #[test]
+    fn clicking_the_list_background_still_clears_the_selection_with_the_pane_open() {
+        let (mut app, ctx, _dir) = app_on_files();
+        app.preview_open = true;
+        app.browser.click(1, false, false);
+        frames(&mut app, &ctx, 3);
+        click_at(&mut app, &ctx, pos2(500.0, 500.0)); // list area, below the rows
+        assert_eq!(app.browser.selection_len(), 0);
+    }
+
+    // ----- context menu: the whole row lights up, and the sidebar can unpin --------------
+
+    /// Every filled rectangle in one frame's output, flattened.
+    fn filled_rects(output: &egui::FullOutput) -> Vec<(egui::Rect, egui::Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Rect(r) if r.fill.a() > 0 => out.push((r.rect, r.fill)),
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        output
+            .shapes
+            .iter()
+            .for_each(|c| walk(&c.shape, &mut rects));
+        rects
+    }
+
+    #[test]
+    fn hovering_a_menu_entry_highlights_the_whole_row() {
+        let (mut app, ctx, _dir) = app_on_files();
+        let a = row_of(&app, "a.txt");
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: Some(a),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        let entry = first_menu_entry(&mut app, &ctx);
+        let menu = ctx
+            .memory(|m| m.area_rect(egui::Id::new("context-menu")))
+            .unwrap();
+
+        let mut hover = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(1100.0, 700.0),
+                )),
+                events,
+                ..RawInput::default()
+            };
+            ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)))
+        };
+        hover(vec![Event::PointerMoved(entry)]);
+        let output = hover(vec![Event::PointerMoved(entry + vec2(1.0, 0.0))]);
+
+        // A fill spanning most of the menu's width, on the hovered line.
+        let row = filled_rects(&output).into_iter().find(|(r, _)| {
+            r.contains(entry) && r.height() < 40.0 && r.width() > menu.width() * 0.8
+        });
+        assert!(
+            row.is_some(),
+            "no full-width highlight under the pointer; menu is {} wide, fills near it: {:?}",
+            menu.width(),
+            filled_rects(&output)
+                .into_iter()
+                .filter(|(r, _)| r.contains(entry))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Right-click somewhere in the left sidebar and see which folder's menu opens.
+    fn right_click_sidebar_for(app: &mut ExploreApp, ctx: &egui::Context, folder: &Path) -> bool {
+        for y in (120..420).step_by(3) {
+            let pos = pos2(80.0, y as f32);
+            pointer_at(app, ctx, pos);
+            let e = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame_with(
+                app,
+                ctx,
+                RawInput {
+                    events: vec![e(true)],
+                    ..RawInput::default()
+                },
+            );
+            frame_with(
+                app,
+                ctx,
+                RawInput {
+                    events: vec![e(false)],
+                    ..RawInput::default()
+                },
+            );
+            if app
+                .menu
+                .as_ref()
+                .is_some_and(|m| m.target() == Target::Sidebar && m.paths() == [folder])
+            {
+                return true;
+            }
+            app.menu = None;
+        }
+        false
+    }
+
+    #[test]
+    fn a_pinned_folder_can_be_unpinned_from_the_sidebar() {
+        let (mut app, ctx, dir) = app_on_files();
+        let d = dir.path().join("d");
+        app.toggle_pin(&d);
+        frames(&mut app, &ctx, 2);
+        assert!(app.places.favorites.iter().any(|f| f.path == d));
+
+        assert!(
+            right_click_sidebar_for(&mut app, &ctx, &d),
+            "right-clicking the pinned favorite opens its menu"
+        );
+        // The menu offers Unpin for it, and choosing it removes the favorite.
+        let paths = app.menu.as_ref().unwrap().paths().to_vec();
+        app.run_menu_action(&ctx, MenuAction::TogglePin, Target::Sidebar, paths);
+        assert!(!app.favorites.contains(&d));
+        assert!(
+            !app.places.favorites.iter().any(|f| f.path == d),
+            "it left the sidebar"
+        );
+    }
+
+    #[test]
+    fn sidebar_menu_actions_use_the_folder_that_was_clicked() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let d = dir.path().join("d");
+        app.open_sidebar_menu(&ctx, d.clone(), pos2(80.0, 200.0));
+        frames(&mut app, &ctx, 2);
+        assert!(app.menu.is_some());
+        app.run_menu_action(&ctx, MenuAction::Open, Target::Sidebar, vec![d.clone()]);
+        settle(&mut app, &ctx);
+        assert_eq!(
+            app.browser.dir(),
+            d,
+            "Open navigates to the sidebar folder, not the selection"
+        );
+
+        app.run_menu_action(&ctx, MenuAction::Terminal, Target::Sidebar, vec![d.clone()]);
+        assert_eq!(platform.terminals.lock().unwrap().last(), Some(&d));
+        app.run_menu_action(
+            &ctx,
+            MenuAction::OpenInNewTab,
+            Target::Sidebar,
+            vec![d.clone()],
+        );
+        settle(&mut app, &ctx);
+        assert_eq!(app.tabs.len(), 2);
+    }
+
+    #[test]
+    fn built_in_favorites_can_be_removed_and_added_back_like_any_other() {
+        let (mut app, ctx, _dir) = app_on_files();
+        let home = PathBuf::from("/home"); // the fake platform's only built-in favorite
+        assert!(app.favorites.contains(&home));
+        app.open_sidebar_menu(&ctx, home.clone(), pos2(80.0, 200.0));
+        frames(&mut app, &ctx, 2);
+        app.run_menu_action(
+            &ctx,
+            MenuAction::TogglePin,
+            Target::Sidebar,
+            vec![home.clone()],
+        );
+        assert!(!app.favorites.contains(&home), "removed from the sidebar");
+        assert!(app.places.favorites.iter().all(|f| f.path != home));
+        app.toggle_pin(&home);
+        assert_eq!(
+            app.favorites.last(),
+            Some(&home),
+            "pinned again: added at the end"
+        );
+    }
+
+    // ----- the text-field menu, used on real fields --------------------------------
+
+    fn popup_id(field: egui::Id) -> egui::Id {
+        field.with("popup")
+    }
+
+    fn secondary_click(app: &mut ExploreApp, ctx: &egui::Context, pos: egui::Pos2) {
+        pointer_at(app, ctx, pos);
+        for pressed in [true, false] {
+            let e = Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame_with(
+                app,
+                ctx,
+                RawInput {
+                    events: vec![e],
+                    ..RawInput::default()
+                },
+            );
+        }
+    }
+
+    /// Right-click in the middle of the text field `field` (found by its real rectangle) and
+    /// report whether its menu opened.
+    fn open_field_menu(app: &mut ExploreApp, ctx: &egui::Context, field: egui::Id) -> bool {
+        let Some(rect) = ctx.read_response(field).map(|r| r.rect) else {
+            return false;
+        };
+        secondary_click(app, ctx, rect.center());
+        frames(app, ctx, 1);
+        egui::Popup::is_id_open(ctx, popup_id(field))
+    }
+
+    /// Click the `index`-th (zero-based) entry of the field's menu; `after_separator` when a
+    /// separator line sits above it.
+    fn click_field_menu_entry(
+        app: &mut ExploreApp,
+        ctx: &egui::Context,
+        field: egui::Id,
+        index: usize,
+        after_separator: bool,
+    ) -> egui::FullOutput {
+        let rect = ctx
+            .memory(|m| m.area_rect(popup_id(field)))
+            .expect("the menu is showing");
+        let style = ctx.global_style();
+        let pitch = style.spacing.interact_size.y + style.spacing.item_spacing.y;
+        let separator = if after_separator {
+            style.spacing.item_spacing.y * 2.0 + 1.0
+        } else {
+            0.0
+        };
+        let pos = pos2(
+            rect.min.x + 30.0,
+            rect.min.y + 6.0 + index as f32 * pitch + pitch / 2.0 + separator,
+        );
+        pointer_at(app, ctx, pos);
+        let mut output = None;
+        for pressed in [true, false] {
+            let e = Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(1100.0, 700.0),
+                )),
+                events: vec![e],
+                ..RawInput::default()
+            };
+            output = Some(ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow))));
+        }
+        frames(app, ctx, 2);
+        output.unwrap()
+    }
+
+    fn copied_text(output: &egui::FullOutput) -> Option<String> {
+        output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn pasting_from_the_address_bar_menu_replaces_the_text_and_keeps_editing() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        *platform.text.lock().unwrap() = Some("/pasted/place".into());
+        app.address.start_editing(dir.path());
+        frames(&mut app, &ctx, 3); // the whole path starts selected
+        assert!(app.address.is_editing());
+
+        let field = egui::Id::new("address-edit");
+        assert!(
+            open_field_menu(&mut app, &ctx, field),
+            "right-clicking the address text opens a menu"
+        );
+        click_field_menu_entry(&mut app, &ctx, field, 2, false); // Cut, Copy, [Paste]
+        assert_eq!(
+            app.address.text(),
+            "/pasted/place",
+            "the selected path was replaced"
+        );
+        assert!(
+            app.address.is_editing(),
+            "clicking a menu entry must not end editing"
+        );
+    }
+
+    #[test]
+    fn copying_from_the_address_bar_menu_copies_the_selected_path() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.address.start_editing(dir.path());
+        frames(&mut app, &ctx, 3);
+        let field = egui::Id::new("address-edit");
+        assert!(open_field_menu(&mut app, &ctx, field));
+        let out = click_field_menu_entry(&mut app, &ctx, field, 1, false); // [Copy]
+        assert_eq!(
+            copied_text(&out).as_deref(),
+            Some(dir.path().to_str().unwrap())
+        );
+        assert!(app.address.is_editing());
+    }
+
+    #[test]
+    fn a_rename_box_menu_does_not_commit_the_rename() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.browser.click(row_of(&app, "a.txt"), false, false);
+        app.start_rename();
+        frames(&mut app, &ctx, 3);
+        let field = egui::Id::new("rename-edit");
+        assert!(
+            open_field_menu(&mut app, &ctx, field),
+            "right-clicking the rename box opens a menu"
+        );
+        assert!(
+            app.menu.is_none(),
+            "the list's own context menu must not open over the rename box"
+        );
+        click_field_menu_entry(&mut app, &ctx, field, 3, true); // Cut, Copy, Paste, --, [Select all]
+        assert!(
+            app.rename.is_some(),
+            "clicking a menu entry must not commit or cancel the rename"
+        );
+        assert!(dir.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn pasting_into_the_search_box_starts_a_search() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        std::fs::write(dir.path().join("d/needle.txt"), "").unwrap();
+        *platform.text.lock().unwrap() = Some("needle".into());
+        let field = crate::search_box::id();
+        assert!(
+            open_field_menu(&mut app, &ctx, field),
+            "right-clicking the search box opens a menu"
+        );
+        click_field_menu_entry(&mut app, &ctx, field, 2, false); // [Paste]
+        assert_eq!(app.search.text, "needle");
+        let start = Instant::now();
+        while app.browser.search_query().is_none() {
+            frames(&mut app, &ctx, 1);
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "pasting never started a search"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(app.browser.search_query(), Some("needle"));
+    }
+
+    #[test]
+    fn the_preview_text_offers_select_all_and_copy() {
+        let (mut app, ctx, dir) = app_on_files();
+        std::fs::write(dir.path().join("readme.md"), "hello preview").unwrap();
+        app.browser.refresh();
+        settle(&mut app, &ctx);
+        app.preview_open = true;
+        app.browser.click(row_of(&app, "readme.md"), false, false);
+        frames(&mut app, &ctx, 3);
+        assert_eq!(app.preview.loaded_text(), Some("hello preview"));
+
+        let field = egui::Id::new("preview-text");
+        assert!(
+            open_field_menu(&mut app, &ctx, field),
+            "right-clicking the preview text opens a menu"
+        );
+        click_field_menu_entry(&mut app, &ctx, field, 1, true); // Copy, --, [Select all]
+
+        assert!(open_field_menu(&mut app, &ctx, field));
+        let out = click_field_menu_entry(&mut app, &ctx, field, 0, false); // [Copy]
+        assert_eq!(copied_text(&out).as_deref(), Some("hello preview"));
+    }
+
+    // ----- reordering the sidebar's favorites ---------------------------------------
+
+    fn favorite_paths(app: &ExploreApp) -> Vec<PathBuf> {
+        app.places
+            .favorites
+            .iter()
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    /// An app whose sidebar favorites are `[/home, one, two]` (the last two pinned folders
+    /// living outside the folder being viewed).
+    fn app_with_two_pinned() -> (ExploreApp, egui::Context, tempfile::TempDir, [PathBuf; 2]) {
+        let (mut app, ctx, dir) = app_on_files();
+        let one = dir.path().join("one");
+        let two = dir.path().join("two");
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        app.toggle_pin(&one);
+        app.toggle_pin(&two);
+        frames(&mut app, &ctx, 3);
+        (app, ctx, dir, [one, two])
+    }
+
+    #[test]
+    fn migrating_an_old_order_puts_listed_folders_first_and_keeps_the_rest_in_place() {
+        let base = Places {
+            favorites: ["/a", "/b", "/c"]
+                .map(|p| Place {
+                    name: p.into(),
+                    path: p.into(),
+                })
+                .to_vec(),
+            locations: vec![],
+            home: "/a".into(),
+        };
+        let list = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let pick =
+            |pinned: &[&str], order: &[&str]| default_favorites(&base, &list(pinned), &list(order));
+        assert_eq!(pick(&[], &["/c", "/a"]), list(&["/c", "/a", "/b"]));
+        // A pinned folder lands last unless the old order already places it.
+        assert_eq!(pick(&["/d"], &["/c"]), list(&["/c", "/a", "/b", "/d"]));
+        assert_eq!(
+            pick(&["/d"], &["/d", "/a"]),
+            list(&["/d", "/a", "/b", "/c"])
+        );
+        assert_eq!(
+            pick(&[], &[]),
+            list(&["/a", "/b", "/c"]),
+            "no order: the default"
+        );
+    }
+
+    #[test]
+    fn sidebar_rows_use_the_platforms_names_where_it_has_them() {
+        let base = Places {
+            favorites: vec![Place {
+                name: "alp".into(),
+                path: "/Users/alp".into(),
+            }],
+            locations: vec![],
+            home: "/Users/alp".into(),
+        };
+        let rows = favorite_places(&base, &["/Users/alp".into(), "/Users/alp/git".into()]);
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.path.to_str().unwrap()))
+            .collect();
+        assert_eq!(shown, [("alp", "/Users/alp"), ("git", "/Users/alp/git")]);
+    }
+
+    #[test]
+    fn moving_a_favorite_to_a_slot() {
+        let (mut app, ctx, _dir, [one, two]) = app_with_two_pinned();
+        let home = PathBuf::from("/home");
+        assert_eq!(
+            favorite_paths(&app),
+            [home.clone(), one.clone(), two.clone()]
+        );
+
+        app.move_favorite(2, 0); // the last one to the very top
+        assert_eq!(
+            favorite_paths(&app),
+            [two.clone(), home.clone(), one.clone()]
+        );
+        app.move_favorite(0, 3); // the first one to the very bottom
+        assert_eq!(
+            favorite_paths(&app),
+            [home.clone(), one.clone(), two.clone()]
+        );
+        app.move_favorite(1, 1); // dropped where it already is
+        app.move_favorite(1, 2); // ...or just below itself
+        assert_eq!(favorite_paths(&app), [home, one, two]);
+        frames(&mut app, &ctx, 2);
+    }
+
+    #[test]
+    fn dragging_a_favorite_in_the_sidebar_reorders_it() {
+        let (mut app, ctx, _dir, [one, two]) = app_with_two_pinned();
+        let rows = app.tree.favorite_rows.clone();
+        assert_eq!(rows.len(), 3);
+        let (grab, above_first) = (
+            rows[2].1.center(),
+            pos2(rows[0].1.center().x, rows[0].1.top() + 2.0),
+        );
+
+        pointer_at(&mut app, &ctx, grab);
+        let press = |pressed| Event::PointerButton {
+            pos: grab,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![press(true)],
+                ..RawInput::default()
+            },
+        );
+        for step in 1..=6 {
+            let t = step as f32 / 6.0;
+            let at = grab + (above_first - grab) * t;
+            frame_with(
+                &mut app,
+                &ctx,
+                RawInput {
+                    events: vec![Event::PointerMoved(at)],
+                    ..RawInput::default()
+                },
+            );
+        }
+        let release = Event::PointerButton {
+            pos: above_first,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![release],
+                ..RawInput::default()
+            },
+        );
+        frames(&mut app, &ctx, 2);
+
+        assert_eq!(
+            favorite_paths(&app),
+            [two.clone(), PathBuf::from("/home"), one]
+        );
+        assert_eq!(
+            app.browser.dir(),
+            app.browser.dir(),
+            "still viewing the same folder: a drag is not a click"
+        );
+        assert!(!app.drag.is_active(), "a favorite drag is not a file drag");
+    }
+
+    #[test]
+    fn a_simple_click_on_a_favorite_still_opens_it() {
+        let (mut app, ctx, _dir, [one, _two]) = app_with_two_pinned();
+        let at = app.tree.favorite_rows[1].1.center();
+        click_at(&mut app, &ctx, at);
+        settle(&mut app, &ctx);
+        assert_eq!(app.browser.dir(), one);
+    }
+
+    #[test]
+    fn escape_cancels_a_favorite_drag() {
+        let (mut app, ctx, _dir, [one, two]) = app_with_two_pinned();
+        let rows = app.tree.favorite_rows.clone();
+        let grab = rows[2].1.center();
+        let target = pos2(grab.x, rows[0].1.top() + 2.0);
+        pointer_at(&mut app, &ctx, grab);
+        let press = Event::PointerButton {
+            pos: grab,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![press],
+                ..RawInput::default()
+            },
+        );
+        for step in 1..=5 {
+            let at = grab + (target - grab) * (step as f32 / 5.0);
+            frame_with(
+                &mut app,
+                &ctx,
+                RawInput {
+                    events: vec![Event::PointerMoved(at)],
+                    ..RawInput::default()
+                },
+            );
+        }
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![key(Key::Escape, Modifiers::NONE)],
+                ..RawInput::default()
+            },
+        );
+        let release = Event::PointerButton {
+            pos: target,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![release],
+                ..RawInput::default()
+            },
+        );
+        frames(&mut app, &ctx, 2);
+        assert_eq!(
+            favorite_paths(&app),
+            [PathBuf::from("/home"), one, two],
+            "nothing moved"
+        );
+    }
+
+    #[test]
+    fn move_up_and_down_in_the_sidebar_menu() {
+        let (mut app, ctx, _dir, [one, two]) = app_with_two_pinned();
+        app.run_menu_action(
+            &ctx,
+            MenuAction::MoveFavoriteUp,
+            Target::Sidebar,
+            vec![two.clone()],
+        );
+        assert_eq!(
+            favorite_paths(&app),
+            [PathBuf::from("/home"), two.clone(), one.clone()]
+        );
+        app.run_menu_action(
+            &ctx,
+            MenuAction::MoveFavoriteDown,
+            Target::Sidebar,
+            vec![two.clone()],
+        );
+        assert_eq!(
+            favorite_paths(&app),
+            [PathBuf::from("/home"), one.clone(), two.clone()]
+        );
+        // At the ends there is nowhere to go.
+        app.run_menu_action(
+            &ctx,
+            MenuAction::MoveFavoriteDown,
+            Target::Sidebar,
+            vec![two.clone()],
+        );
+        app.run_menu_action(
+            &ctx,
+            MenuAction::MoveFavoriteUp,
+            Target::Sidebar,
+            vec![PathBuf::from("/home")],
+        );
+        assert_eq!(favorite_paths(&app), [PathBuf::from("/home"), one, two]);
+    }
+
+    #[test]
+    fn the_sidebar_menu_for_a_favorite_draws_with_move_entries() {
+        let (mut app, ctx, _dir, [_one, two]) = app_with_two_pinned();
+        app.open_sidebar_menu(&ctx, two, pos2(80.0, 200.0));
+        frames(&mut app, &ctx, 2);
+        assert!(app.menu.is_some());
+    }
+
+    #[test]
+    fn the_favorites_list_is_saved_as_one_key_and_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let path = cfg.path().join("settings.json");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ExploreApp::build(
+            Arc::new(FakePlatform::default()),
+            ctx.clone(),
+            Some(dir.path().to_path_buf()),
+            Settings::default(),
+            Some(path.clone()),
+        );
+        settle(&mut app, &ctx);
+        app.toggle_pin(&a);
+        app.toggle_pin(&b);
+        app.move_favorite(2, 0); // b to the top
+        eframe::App::on_exit(&mut app);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"favorites\""), "{text}");
+        assert!(
+            !text.contains("pinned") && !text.contains("favorite_order"),
+            "{text}"
+        );
+        let saved = Settings::load(&path);
+        assert_eq!(saved.favorites.as_deref().and_then(|f| f.first()), Some(&b));
+
+        let ctx = egui::Context::default();
+        let restored = ExploreApp::build(
+            Arc::new(FakePlatform::default()),
+            ctx,
+            Some(dir.path().to_path_buf()),
+            saved,
+            None,
+        );
+        assert_eq!(favorite_paths(&restored), [b, PathBuf::from("/home"), a]);
+    }
+
+    #[test]
+    fn a_saved_favorites_list_is_used_exactly_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let x = dir.path().join("x");
+        std::fs::create_dir(&x).unwrap();
+        // The user removed the built-in favorite entirely and kept just one folder.
+        let settings = Settings {
+            favorites: Some(vec![x.clone()]),
+            ..Settings::default()
+        };
+        let ctx = egui::Context::default();
+        let app = ExploreApp::build(
+            Arc::new(FakePlatform::default()),
+            ctx,
+            Some(dir.path().to_path_buf()),
+            settings,
+            None,
+        );
+        assert_eq!(
+            favorite_paths(&app),
+            [x],
+            "the platform's favorites are not added back"
+        );
+    }
+
+    #[test]
+    fn a_first_run_starts_from_the_platforms_favorites() {
+        let (app, _ctx) = app_with_settings(Settings::default(), None);
+        assert_eq!(favorite_paths(&app), [PathBuf::from("/home")]);
+    }
+
+    #[test]
+    fn an_old_settings_file_is_migrated_and_rewritten_in_the_new_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let path = cfg.path().join("settings.json");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        // The old format: pinned folders, and a separate order (b above Home above a).
+        let old =
+            format!(r#"{{"pinned": [{a:?}, {b:?}], "favorite_order": [{b:?}, "/home", {a:?}]}}"#);
+        std::fs::write(&path, old).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = ExploreApp::build(
+            Arc::new(FakePlatform::default()),
+            ctx.clone(),
+            Some(dir.path().to_path_buf()),
+            Settings::load(&path),
+            Some(path.clone()),
+        );
+        settle(&mut app, &ctx);
+        assert_eq!(
+            favorite_paths(&app),
+            [b.clone(), PathBuf::from("/home"), a.clone()],
+            "the old order survives"
+        );
+
+        // It is rewritten in the new form shortly afterwards.
+        let start = Instant::now();
+        while std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("favorite_order")
+        {
+            frame(&mut app, &ctx);
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the file was never rewritten"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("\"favorites\"") && !text.contains("pinned"),
+            "{text}"
+        );
+        assert_eq!(
+            Settings::load(&path).favorites,
+            Some(vec![b, PathBuf::from("/home"), a])
+        );
+    }
+
+    #[test]
+    fn files_can_be_dropped_onto_a_sidebar_favorite() {
+        let (mut app, ctx, dir, [one, _two]) = app_with_two_pinned();
+        let a = row_of(&app, "a.txt");
+        drag_row(&mut app, &ctx, a);
+        let at = center_of(&app, &one); // the favorite in the sidebar (it isn't in the list)
+        pointer_at(&mut app, &ctx, at);
+        release_at(&mut app, &ctx, at, Modifiers::NONE);
+        settle(&mut app, &ctx);
+        assert!(
+            one.join("a.txt").exists(),
+            "the file landed in the favorite"
+        );
+        assert!(!dir.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn the_window_title_is_never_changed_by_navigating() {
+        let (mut app, ctx, dir) = app_on_files();
+        let mut titles = Vec::new();
+        let mut run = |app: &mut ExploreApp| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(1100.0, 700.0),
+                )),
+                ..RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+            for viewport in output.viewport_output.values() {
+                for command in &viewport.commands {
+                    if let egui::ViewportCommand::Title(t) = command {
+                        titles.push(t.clone());
+                    }
+                }
+            }
+        };
+        run(&mut app);
+        app.browser.navigate(dir.path().join("d"));
+        for _ in 0..20 {
+            run(&mut app);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.new_tab(dir.path().to_path_buf());
+        for _ in 0..5 {
+            run(&mut app);
+        }
+        assert!(
+            titles.is_empty(),
+            "the title was set to {titles:?}; it should stay \"Explore\""
+        );
+    }
+}

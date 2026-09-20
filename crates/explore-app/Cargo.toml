@@ -1,0 +1,19 @@
+[package]
+name = "explore-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "explore"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+explore-core.workspace = true
+explore-platform.workspace = true
+explore-ui.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+explore-platform-macos.workspace = true

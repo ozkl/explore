@@ -1,0 +1,17 @@
+[package]
+name = "explore-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+eframe.workspace = true
+egui_extras.workspace = true
+explore-core.workspace = true
+explore-platform.workspace = true
+
+[dev-dependencies]
+raw-window-handle.workspace = true
+tempfile = "3"

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[workspace.dependencies]
+bitflags = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# 0.36 needs rustc 1.95; installed toolchain is 1.93. Same winit (0.30) either way.
+eframe = "0.35"
+egui = "0.35"
+egui_extras = "0.35"
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+explore-core = { path = "crates/explore-core" }
+explore-platform = { path = "crates/explore-platform" }
+explore-platform-macos = { path = "crates/explore-platform-macos" }
+explore-ui = { path = "crates/explore-ui" }
