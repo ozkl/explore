@@ -32,6 +32,8 @@ pub enum PinChoice {
 pub enum MenuAction {
     Open,
     OpenInNewTab,
+    /// Browse inside a package (an `.app`, say) as if it were a folder.
+    ShowPackageContents,
     OpenWith(PathBuf),
     /// A user-defined entry from `context-menu.json`.
     OpenExtra(ExtraItem),
@@ -59,6 +61,8 @@ pub struct MenuInput<'a> {
     /// Exactly one item is selected and it's a folder.
     pub folder: bool,
     pub can_paste: bool,
+    /// Exactly one item is selected and it is a package: a folder that opens as a file.
+    pub package: bool,
     pub pin: PinChoice,
     /// The user's own entries for the single item selected (see `context-menu.json`).
     pub extras: &'a [ExtraItem],
@@ -75,6 +79,8 @@ pub struct MenuState {
     paths: Vec<PathBuf>,
     /// Exactly one item, and it is a folder.
     folder: bool,
+    /// Exactly one item, and it is a package.
+    package: bool,
     /// Loaded the first time "Open with" is expanded.
     apps: Option<Vec<AppInfo>>,
 }
@@ -90,6 +96,10 @@ impl MenuState {
 
     pub fn folder(&self) -> bool {
         self.folder
+    }
+
+    pub fn package(&self) -> bool {
+        self.package
     }
 }
 
@@ -108,8 +118,15 @@ impl MenuState {
             target,
             paths,
             folder,
+            package: false,
             apps: None,
         }
+    }
+
+    /// Mark the menu as being for a single package.
+    pub fn with_package(mut self, package: bool) -> Self {
+        self.package = package;
+        self
     }
 }
 
@@ -180,6 +197,13 @@ fn items(
     let single = input.items.len() == 1;
 
     pick(action, MenuAction::Open, entry(ui, "Open", "↩", true));
+    if input.package {
+        pick(
+            action,
+            MenuAction::ShowPackageContents,
+            entry(ui, "Show Package Contents", "", true),
+        );
+    }
     if input.folder {
         pick(
             action,

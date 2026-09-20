@@ -47,7 +47,11 @@ impl FakePlatform {
 
 impl Platform for FakePlatform {
     fn read_dir(&self, dir: &Path) -> io::Result<Vec<FileEntry>> {
-        read_dir_with(dir, &|_, _| EntryFlags::default())
+        // Like macOS: an `.app` is a package, a folder that opens as a single item.
+        read_dir_with(dir, &|path, _| EntryFlags {
+            package: path.extension().is_some_and(|e| e == "app"),
+            ..EntryFlags::default()
+        })
     }
 
     fn places(&self) -> Places {

@@ -735,7 +735,12 @@ impl ExploreApp {
         };
         let folder = matches!(self.browser.selected_entries().as_slice(), [e] if e.is_folder())
             && target == Target::Items;
-        self.replace_menu(ctx, MenuState::new(req.pos, target, paths, folder));
+        let package = matches!(self.browser.selected_entries().as_slice(), [e] if e.is_package)
+            && target == Target::Items;
+        self.replace_menu(
+            ctx,
+            MenuState::new(req.pos, target, paths, folder).with_package(package),
+        );
     }
 
     /// Right-click on a folder in the sidebar.
@@ -768,6 +773,7 @@ impl ExploreApp {
         };
         let paths = state.paths().to_vec();
         let folder = state.folder();
+        let package = state.package();
         let target = state.target();
         let pin = match paths.first() {
             Some(p) if folder && self.favorites.contains(p) => PinChoice::Unpin,
@@ -788,6 +794,7 @@ impl ExploreApp {
             favorite,
             pin,
             extras,
+            package,
             can_paste: self.actions.can_paste(),
             items: &paths,
         };
@@ -824,6 +831,11 @@ impl ExploreApp {
                 (Target::Sidebar | Target::Address, Some(dir)) => self.browser.navigate(dir),
                 _ => self.browser.open_paths(&paths),
             },
+            MenuAction::ShowPackageContents => {
+                if let Some(package) = subject {
+                    self.browser.navigate(package);
+                }
+            }
             MenuAction::OpenInNewTab => {
                 if let Some(dir) = subject {
                     self.new_tab(dir);
@@ -3615,6 +3627,112 @@ mod tests {
             &ctx,
             egui::Id::new("context-menu")
         ));
+    }
+
+    // ----- Show Package Contents ---------------------------------------------------
+
+    /// The usual test folder plus `Thing.app/Contents/Info.plist`.
+    fn app_with_a_package() -> (
+        ExploreApp,
+        egui::Context,
+        tempfile::TempDir,
+        Arc<FakePlatform>,
+    ) {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let contents = dir.path().join("Thing.app/Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        std::fs::write(contents.join("Info.plist"), "plist").unwrap();
+        app.browser.refresh();
+        settle(&mut app, &ctx);
+        (app, ctx, dir, platform)
+    }
+
+    #[test]
+    fn a_package_offers_show_package_contents_right_below_open() {
+        let (mut app, ctx, _dir, _platform) = app_with_a_package();
+        let labels = menu_labels_for(&mut app, &ctx, "Thing.app");
+        assert!(
+            position_of(&labels, "Open") < position_of(&labels, "Show Package Contents")
+                && position_of(&labels, "Show Package Contents") < position_of(&labels, "Cut"),
+            "{labels:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_single_package_offers_show_package_contents() {
+        let (mut app, ctx, _dir, _platform) = app_with_a_package();
+        for plain in ["a.txt", "d"] {
+            let labels = menu_labels_for(&mut app, &ctx, plain);
+            assert!(
+                !labels.contains(&"Show Package Contents".into()),
+                "{plain}: {labels:?}"
+            );
+        }
+        // A package selected together with something else: which one would it enter?
+        app.browser.click(row_of(&app, "Thing.app"), false, false);
+        app.browser.click(row_of(&app, "a.txt"), false, true);
+        let labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        assert!(
+            !labels.contains(&"Show Package Contents".into()),
+            "{labels:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_show_package_contents_browses_inside_the_package() {
+        let (mut app, ctx, dir, _platform) = app_with_a_package();
+        let row = row_of(&app, "Thing.app");
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: Some(row),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        frames(&mut app, &ctx, 2);
+        let out = {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
+                ..RawInput::default()
+            };
+            ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)))
+        };
+        let (_, at) = painted_text(&out)
+            .into_iter()
+            .find(|(t, _)| t == "Show Package Contents")
+            .expect("the entry is in the menu");
+        click_at(&mut app, &ctx, at + vec2(10.0, 6.0));
+        settle(&mut app, &ctx);
+
+        let package = dir.path().join("Thing.app");
+        assert_eq!(
+            app.browser.dir(),
+            package,
+            "entered the package, not launched it"
+        );
+        assert!(
+            (0..app.browser.len()).any(|i| app.browser.entry(i).unwrap().name == "Contents"),
+            "its contents are listed"
+        );
+        assert!(
+            app.actions.notice().is_none_or(|n| !n.is_error),
+            "no error was reported"
+        );
+    }
+
+    #[test]
+    fn opening_a_package_still_launches_it_and_does_not_enter_it() {
+        let (mut app, ctx, dir, platform) = app_with_a_package();
+        let package = dir.path().join("Thing.app");
+        app.browser.click(row_of(&app, "Thing.app"), false, false);
+        app.run_menu_action(&ctx, MenuAction::Open, Target::Items, vec![package.clone()]);
+        settle(&mut app, &ctx);
+        assert_eq!(*platform.opened.lock().unwrap(), [package]);
+        assert_eq!(
+            app.browser.dir(),
+            dir.path(),
+            "Open leaves the folder as it was"
+        );
     }
 
     #[test]

@@ -26,7 +26,7 @@ MIT licensed (`LICENSE`).
 ```bash
 cargo run -p explore-app --release [-- /some/folder]   # binary is named `explore`
 scripts/bundle.sh [--debug]     # builds target/bundle/Explore.app (icon + Info.plist + ad-hoc signature)
-cargo test --workspace          # ~309 tests: core 87, platform-macos 20, ui 202
+cargo test --workspace          # ~313 tests: core 87, platform-macos 20, ui 206
 ```
 
 **The quality gate before calling anything done** (all four):
@@ -95,7 +95,8 @@ process via the login shell, reports back through a callback), Quick Look, prope
 - `details.rs` (table) / `grid.rs` (icon view): both return a `DetailsOutput`
   (rename, drag start, context request, middle-click).
 - `navtree.rs` (sidebar: favorites + lazy disk tree; drag to reorder favorites), `address.rs`
-  (breadcrumbs, editable path), `menu.rs` (context menus), `text_menu.rs` (Cut/Copy/Paste for
+  (breadcrumbs, editable path), `menu.rs` (context menus; a package row like `.app` also gets "Show Package Contents", which just
+  navigates into it), `text_menu.rs` (Cut/Copy/Paste for
   text fields), `properties.rs`, `preview.rs`, `dialogs.rs`, `tabs.rs`, `search_box.rs`,
   `keys.rs` (all shortcuts), `icons.rs` (icon + thumbnail texture caches), `fonts.rs`,
   `subdirs.rs` (cached sub-folder lists), `testing.rs` (`FakePlatform`).
