@@ -871,8 +871,43 @@ mod tests {
         b.set_sort(SortSpec {
             key: SortKey::Size,
             ascending: false,
+            ..SortSpec::default()
         });
         assert_eq!(names(&b), ["a", "big.bin", "b.txt"]);
+    }
+
+    #[test]
+    fn folders_can_be_mixed_in_with_the_files() {
+        let (_t, _p, mut b) = fixture();
+        b.set_sort(SortSpec {
+            key: SortKey::Size,
+            ascending: false,
+            folders_first: false,
+        });
+        // The folder a/ has size 0, so by size it sorts among the files, last.
+        assert_eq!(names(&b), ["big.bin", "b.txt", "a"]);
+        b.set_sort(SortSpec {
+            folders_first: true,
+            ..b.sort()
+        });
+        assert_eq!(names(&b), ["a", "big.bin", "b.txt"], "and back on top");
+    }
+
+    #[test]
+    fn a_change_of_the_folders_first_choice_keeps_the_selection() {
+        let (_t, _p, mut b) = fixture();
+        b.click(2, false, false); // big.bin
+        let picked = selected_names(&b).join(",");
+        b.set_sort(SortSpec {
+            folders_first: false,
+            key: SortKey::Size,
+            ascending: false,
+        });
+        assert_eq!(
+            selected_names(&b).join(","),
+            picked,
+            "selection follows the item"
+        );
     }
 
     fn selected_names(b: &Browser) -> Vec<&str> {
@@ -1097,6 +1132,7 @@ mod tests {
         b.set_sort(SortSpec {
             key: SortKey::Size,
             ascending: false,
+            ..SortSpec::default()
         });
         assert_eq!(names(&b), ["big.bin", "b.txt"]);
     }

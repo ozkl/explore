@@ -81,7 +81,10 @@ pub fn expand_tilde(input: &str, home: &Path) -> PathBuf {
     let input = input.trim();
     if input == "~" {
         home.to_path_buf()
-    } else if let Some(rest) = input.strip_prefix("~/") {
+    } else if let Some(rest) = input
+        .strip_prefix("~/")
+        .or_else(|| input.strip_prefix("~\\"))
+    {
         home.join(rest)
     } else {
         PathBuf::from(input)
@@ -157,6 +160,11 @@ mod tests {
         let home = Path::new("/Users/alp");
         assert_eq!(expand_tilde("~", home), home);
         assert_eq!(expand_tilde(" ~/src ", home), p("/Users/alp/src"));
+        assert_eq!(
+            expand_tilde("~\\src", home),
+            p("/Users/alp/src"),
+            "typed with a Windows-style backslash"
+        );
         assert_eq!(expand_tilde("/tmp", home), p("/tmp"));
         assert_eq!(expand_tilde("~bob", home), p("~bob"));
     }

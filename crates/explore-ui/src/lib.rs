@@ -6,6 +6,8 @@ use std::sync::Arc;
 mod actions;
 mod address;
 mod app;
+mod background_load;
+mod bar;
 mod browser;
 mod commands;
 mod details;
@@ -22,6 +24,7 @@ mod navtree;
 mod preview;
 mod properties;
 mod search_box;
+mod shortcut_label;
 mod subdirs;
 mod tabs;
 #[cfg(test)]

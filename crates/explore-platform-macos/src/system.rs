@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use explore_platform::{
-    AppInfo, CommandDone, CommandSpec, FontFile, PlatformError, Properties, QuickLookHandle, Result,
+    AppInfo, CommandDone, CommandSpec, FontFile, PlatformError, Properties, QuickLookHandle,
+    Result, WindowArgs,
 };
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSFileManager, NSString, NSURL};
@@ -73,16 +74,70 @@ pub(crate) fn open_with(path: &Path, app: &Path) -> Result<()> {
     )
 }
 
-pub(crate) fn open_terminal(dir: &Path) -> Result<()> {
-    run_open(
-        dir,
-        &[
-            "-a".as_ref(),
-            "Terminal".as_ref(),
-            "--".as_ref(),
-            dir.as_os_str(),
-        ],
-    )
+pub(crate) fn open_terminal(dir: &Path, app: Option<&str>, args: &[String]) -> Result<()> {
+    match app {
+        Some(app) => open_terminal_app(dir, app, args),
+        None => run_open(
+            dir,
+            &[
+                "-a".as_ref(),
+                "Terminal".as_ref(),
+                "--".as_ref(),
+                dir.as_os_str(),
+            ],
+        ),
+    }
+}
+
+/// A user-chosen terminal (`Settings::terminal_app`/`terminal_args`) is launched directly
+/// through the login shell (so a Homebrew-installed one is found), with `args` (already
+/// resolved: `{dir}` filled in) passed exactly as given. This is deliberately not
+/// `open -a <app> -- <dir>` (what the default "Terminal" case above uses): that only works for
+/// an app that registers itself as able to open a folder as a *document*, and most third-party
+/// terminals don't — confirmed on real hardware with Alacritty, which fails outright with
+/// "cannot open files in the 'folder' format" rather than starting in `dir`.
+fn open_terminal_app(dir: &Path, app: &str, args: &[String]) -> Result<()> {
+    let fail = |reason: String| PlatformError::Open {
+        path: dir.to_path_buf(),
+        reason,
+    };
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    Command::new(shell)
+        .args(["-l", "-c", "exec \"$0\" \"$@\"", app])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| fail(e.to_string()))
+}
+
+/// Another window is another copy of this program. The running executable is started
+/// directly (inside a bundle that is `Explore.app/Contents/MacOS/Explore`), and winit brings
+/// its window to the front like any freshly started app.
+pub(crate) fn open_new_window(args: &WindowArgs) -> Result<()> {
+    let fail = |reason: String| PlatformError::Open {
+        path: args.start.clone().unwrap_or_default(),
+        reason,
+    };
+    let exe = std::env::current_exe().map_err(|e| fail(e.to_string()))?;
+    spawn_detached(&exe, &args.to_args()).map_err(|e| fail(e.to_string()))
+}
+
+/// Start `program` without waiting for it and without sharing our terminal.
+fn spawn_detached(program: &Path, args: &[std::ffi::OsString]) -> io::Result<()> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Reap it when it exits, so a closed window doesn't linger as a zombie of ours.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// Run a user-defined command on a background thread. It goes through the user's login
@@ -340,6 +395,110 @@ mod tests {
 
         let err = run("true", &[], &dir.path().join("missing")).unwrap_err();
         assert!(matches!(err, PlatformError::Command { .. }), "{err}");
+    }
+
+    /// A fake terminal executable that records its own argv to `dir/args.txt`.
+    fn fake_terminal(dir: &Path) -> (PathBuf, PathBuf) {
+        let out = dir.join("args.txt");
+        let script = dir.join("fake-terminal.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s|' \"$@\" > '{}'\n", out.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        (script, out)
+    }
+
+    fn wait_for(out: &Path) -> String {
+        for _ in 0..200 {
+            if out.exists() && std::fs::metadata(out).unwrap().len() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        std::fs::read_to_string(out).unwrap()
+    }
+
+    #[test]
+    fn a_configured_terminal_app_is_launched_with_its_args_not_opened_as_a_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let (script, out) = fake_terminal(dir.path());
+        let target = tempfile::tempdir().unwrap();
+
+        open_terminal(
+            target.path(),
+            Some(&script.to_string_lossy()),
+            &[
+                "--working-directory".into(),
+                target.path().display().to_string(),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            wait_for(&out),
+            format!("--working-directory|{}|", target.path().display()),
+            "not `open -a`'s document mechanism, which fails for apps like Alacritty that \
+             don't register as able to open a folder"
+        );
+    }
+
+    #[test]
+    fn a_configured_terminal_apps_args_can_use_a_different_flag_and_order() {
+        // Some terminals want a different flag, or {dir} somewhere other than last —
+        // `Settings::terminal_argv` resolves that before this ever sees it.
+        let dir = tempfile::tempdir().unwrap();
+        let (script, out) = fake_terminal(dir.path());
+        let target = tempfile::tempdir().unwrap();
+
+        open_terminal(
+            target.path(),
+            Some(&script.to_string_lossy()),
+            &[
+                "-e".into(),
+                "cd".into(),
+                target.path().display().to_string(),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            wait_for(&out),
+            format!("-e|cd|{}|", target.path().display())
+        );
+    }
+
+    #[test]
+    fn a_new_window_process_is_started_with_the_arguments_and_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("args.txt");
+        let script = format!("printf '%s|' \"$@\" > '{}'", out.display());
+        let args = WindowArgs {
+            start: Some("/tmp/My Folder".into()),
+            position: Some([10.0, 20.0]),
+            secondary: true,
+        }
+        .to_args();
+        let mut all: Vec<std::ffi::OsString> = vec!["-c".into(), script.into(), "sh".into()];
+        all.extend(args);
+        let started = std::time::Instant::now();
+        spawn_detached(Path::new("/bin/sh"), &all).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+
+        for _ in 0..200 {
+            if out.exists() && std::fs::metadata(&out).unwrap().len() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "--secondary|--position=10,20|--|/tmp/My Folder|"
+        );
+        assert!(spawn_detached(Path::new("/no/such/program"), &[]).is_err());
     }
 
     #[test]

@@ -3,12 +3,21 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Id, Key, TextEdit};
+use eframe::egui::{
+    self, Align, Frame, Id, Key, Layout, Rect, Sense, Spinner, TextEdit, UiBuilder, pos2, vec2,
+};
 use explore_platform::Platform;
 
+use crate::bar::{BAR_HEIGHT, paint_frame};
 use crate::text_menu;
 
 const DEBOUNCE: Duration = Duration::from_millis(220);
+
+/// How wide the toolbar makes the field; the address bar gets everything else.
+pub const WIDTH: f32 = 240.0;
+
+/// Room kept at the right end for the spinner while a search runs.
+const SPINNER_ROOM: f32 = 24.0;
 
 #[derive(Default)]
 pub struct SearchBox {
@@ -24,15 +33,41 @@ pub fn id() -> Id {
     Id::new("search-box")
 }
 
+/// The whole framed field, so a click on its padding also focuses the text.
+fn frame_id() -> Id {
+    Id::new("search-frame")
+}
+
 impl SearchBox {
-    /// Draw the field. Returns true if it has keyboard focus.
+    /// Draw the field: framed like the address bar, filling the width it is given. Returns
+    /// true if it has keyboard focus.
     pub fn show(&mut self, ui: &mut egui::Ui, searching: bool, platform: &dyn Platform) -> bool {
-        let response = ui.add(
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::hover());
+        let frame = ui.interact(rect, frame_id(), Sense::click());
+        paint_frame(ui, rect);
+
+        let room = if searching { SPINNER_ROOM } else { 0.0 };
+        let mut inner = ui.new_child(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_max(
+                    rect.min + vec2(6.0, 2.0),
+                    rect.max - vec2(6.0 + room, 2.0),
+                ))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        inner.set_clip_rect(rect.shrink(1.0));
+        let response = inner.add(
             TextEdit::singleline(&mut self.text)
                 .id(id())
                 .hint_text("Search")
-                .desired_width(170.0),
+                .frame(Frame::NONE)
+                .desired_width(f32::INFINITY)
+                .vertical_align(Align::Center),
         );
+        if frame.clicked() {
+            response.request_focus();
+        }
         let menu = text_menu::attach(
             ui.ctx(),
             &response,
@@ -61,7 +96,8 @@ impl SearchBox {
             }
         }
         if searching {
-            ui.spinner();
+            let at = pos2(rect.right() - 6.0 - SPINNER_ROOM / 2.0, rect.center().y);
+            Spinner::new().paint_at(ui, Rect::from_center_size(at, vec2(14.0, 14.0)));
         }
         response.has_focus()
     }

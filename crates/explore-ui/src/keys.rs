@@ -31,6 +31,8 @@ pub struct Keys {
     pub extend: bool,
     pub typed: String,
     pub new_tab: bool,
+    /// Open the folder being viewed in a new window.
+    pub new_window: bool,
     pub close_tab: bool,
     /// +1 next tab, -1 previous.
     pub cycle_tab: isize,
@@ -71,6 +73,10 @@ pub fn read(ctx: &egui::Context, c: &Context) -> Keys {
         // ⌘⌥T before ⌘T, which would also match it.
         k.terminal = i.consume_key(cmd | alt, Key::T);
         k.new_tab = !k.terminal && i.consume_key(cmd, Key::T);
+        // ⌘N only: consume_key would also match ⌘⇧N, which is "New folder".
+        if !i.modifiers.shift && !i.modifiers.alt {
+            k.new_window = i.consume_key(cmd, Key::N);
+        }
         k.close_tab = i.consume_key(cmd, Key::W);
         k.find = i.consume_key(cmd, Key::F);
         // Most specific combinations first: egui lets extra modifiers through, so ⌘1 would
@@ -232,6 +238,15 @@ mod tests {
         let k = details(Key::T, CMD);
         assert!(k.new_tab);
         assert!(!k.terminal);
+    }
+
+    #[test]
+    fn cmd_n_opens_a_window_and_cmd_shift_n_is_still_new_folder() {
+        let k = details(Key::N, CMD);
+        assert!(k.new_window && !k.new_folder);
+        let k = details(Key::N, CMD | Modifiers::SHIFT);
+        assert!(k.new_folder, "⌘⇧N creates a folder");
+        assert!(!k.new_window, "and doesn't also open a window");
     }
 
     #[test]

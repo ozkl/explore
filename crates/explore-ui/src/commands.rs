@@ -40,7 +40,11 @@ impl CommandRunner {
             args: item.expand_args(path),
             cwd,
         };
-        let (tx, repaint, name) = (self.tx.clone(), self.repaint.clone(), item.name.clone());
+        let (tx, repaint, name) = (
+            self.tx.clone(),
+            self.repaint.clone(),
+            item.display_name(path),
+        );
         self.platform.run_command(
             spec,
             Box::new(move |result| {

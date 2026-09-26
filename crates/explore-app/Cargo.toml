@@ -17,3 +17,9 @@ explore-ui.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 explore-platform-macos.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+explore-platform-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+explore-platform-linux.workspace = true

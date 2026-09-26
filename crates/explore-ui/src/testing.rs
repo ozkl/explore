@@ -8,8 +8,11 @@ use explore_core::dnd::DropEffects;
 use explore_core::entry::{EntryFlags, FileEntry, read_dir_with};
 use explore_platform::{
     CommandDone, CommandSpec, DragEndCallback, HasWindowHandle, IconImage, IconSpec, Place, Places,
-    Platform, PointerState, Result, TrashResult, Trashed, WatchHandle,
+    Platform, PointerState, Result, TrashResult, Trashed, WatchHandle, WindowArgs,
 };
+
+/// One recorded `open_terminal` call: the directory, the requested app (if any), and its args.
+pub type TerminalCall = (PathBuf, Option<String>, Vec<String>);
 
 #[derive(Default)]
 pub struct FakePlatform {
@@ -25,13 +28,27 @@ pub struct FakePlatform {
     pub drag_end: Mutex<Option<DragEndCallback>>,
     /// Records of the OS-level actions the UI asked for.
     pub revealed: Mutex<Vec<PathBuf>>,
-    pub terminals: Mutex<Vec<PathBuf>>,
+    /// Each "Open terminal" call: the directory, the requested app (if any), and its args.
+    pub terminals: Mutex<Vec<TerminalCall>>,
+    /// New windows asked for (each would be another copy of the app).
+    pub new_windows: Mutex<Vec<WindowArgs>>,
+    /// When set, opening a new window "fails" with this reason.
+    pub new_window_error: Mutex<Option<String>>,
     /// Commands started by user-defined menu entries.
     pub commands: Mutex<Vec<CommandSpec>>,
     /// When set, every command "fails" with this reason.
     pub command_error: Mutex<Option<String>>,
     pub opened_with: Mutex<Vec<(PathBuf, PathBuf)>>,
     pub quick_looks: Mutex<Vec<Vec<PathBuf>>>,
+    /// Flips `supports_quick_look` to `false`, simulating a platform with no Quick Look
+    /// equivalent (the default, `false`, keeps existing tests' assumption that it works).
+    pub quick_look_unsupported: Mutex<bool>,
+    /// Flips `icons_may_load_in_background` to `true`, simulating Windows/Linux (the
+    /// default, `false`, matches macOS and keeps existing tests' assumption that
+    /// `icon`/`thumbnail` resolve synchronously within the same frame).
+    pub icons_may_load_in_background: Mutex<bool>,
+    /// What `icon`/`thumbnail` return; `None` (the default) means "no icon".
+    pub icon_image: Mutex<Option<IconImage>>,
     pub opened: Mutex<Vec<PathBuf>>,
     pub watchers: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -71,7 +88,7 @@ impl Platform for FakePlatform {
     }
 
     fn icon(&self, _: &IconSpec, _: u32) -> Option<IconImage> {
-        None
+        self.icon_image.lock().unwrap().clone()
     }
 
     fn trash(&self, paths: &[PathBuf]) -> TrashResult {
@@ -123,7 +140,11 @@ impl Platform for FakePlatform {
     }
 
     fn thumbnail(&self, _: &Path, _: u32) -> Option<IconImage> {
-        None
+        self.icon_image.lock().unwrap().clone()
+    }
+
+    fn icons_may_load_in_background(&self) -> bool {
+        *self.icons_may_load_in_background.lock().unwrap()
     }
 
     fn reveal(&self, path: &Path) -> Result<()> {
@@ -154,8 +175,23 @@ impl Platform for FakePlatform {
         Ok(())
     }
 
-    fn open_terminal(&self, dir: &Path) -> Result<()> {
-        self.terminals.lock().unwrap().push(dir.to_path_buf());
+    fn open_terminal(&self, dir: &Path, app: Option<&str>, args: &[String]) -> Result<()> {
+        self.terminals.lock().unwrap().push((
+            dir.to_path_buf(),
+            app.map(String::from),
+            args.to_vec(),
+        ));
+        Ok(())
+    }
+
+    fn open_new_window(&self, args: &WindowArgs) -> Result<()> {
+        if let Some(reason) = self.new_window_error.lock().unwrap().clone() {
+            return Err(explore_platform::PlatformError::Open {
+                path: args.start.clone().unwrap_or_default(),
+                reason,
+            });
+        }
+        self.new_windows.lock().unwrap().push(args.clone());
         Ok(())
     }
 
@@ -174,6 +210,10 @@ impl Platform for FakePlatform {
     fn quick_look(&self, paths: &[PathBuf]) -> Result<explore_platform::QuickLookHandle> {
         self.quick_looks.lock().unwrap().push(paths.to_vec());
         Ok(explore_platform::QuickLookHandle::new(()))
+    }
+
+    fn supports_quick_look(&self) -> bool {
+        !*self.quick_look_unsupported.lock().unwrap()
     }
 
     fn properties(&self, path: &Path) -> io::Result<explore_platform::Properties> {

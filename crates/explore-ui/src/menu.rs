@@ -7,6 +7,8 @@ use eframe::egui::{self, Align, Button, Context, Id, LayerId, Layout, Popup, Pop
 use explore_core::context_menu::ExtraItem;
 use explore_platform::{AppInfo, Platform};
 
+use crate::shortcut_label::sc;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     /// Right-click on the selected item(s).
@@ -32,6 +34,8 @@ pub enum PinChoice {
 pub enum MenuAction {
     Open,
     OpenInNewTab,
+    /// Show the folder in another window (another copy of the app).
+    OpenInNewWindow,
     /// Browse inside a package (an `.app`, say) as if it were a folder.
     ShowPackageContents,
     OpenWith(PathBuf),
@@ -47,6 +51,8 @@ pub enum MenuAction {
     NewFolder,
     TogglePin,
     Reveal,
+    /// Scroll to and highlight the folder in the sidebar's disk tree.
+    ShowInSidebar,
     Terminal,
     QuickLook,
     Properties,
@@ -177,6 +183,17 @@ fn pick(action: &mut Option<MenuAction>, a: MenuAction, hit: bool) {
     }
 }
 
+/// The OS's own name for revealing an item in its file manager.
+fn reveal_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Open in Explorer"
+    } else if cfg!(target_os = "linux") {
+        "Show in File Manager"
+    } else {
+        "Show in Finder"
+    }
+}
+
 fn entry(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
     ui.add_enabled(
         enabled,
@@ -196,7 +213,11 @@ fn items(
 ) {
     let single = input.items.len() == 1;
 
-    pick(action, MenuAction::Open, entry(ui, "Open", "↩", true));
+    pick(
+        action,
+        MenuAction::Open,
+        entry(ui, "Open", sc("↩", "Enter"), true),
+    );
     if input.package {
         pick(
             action,
@@ -209,6 +230,11 @@ fn items(
             action,
             MenuAction::OpenInNewTab,
             entry(ui, "Open in new tab", "", true),
+        );
+        pick(
+            action,
+            MenuAction::OpenInNewWindow,
+            entry(ui, "Open in new window", "", true),
         );
     } else if single {
         let file = input.items[0].clone();
@@ -232,17 +258,26 @@ fn items(
         });
     }
     if !input.extras.is_empty() {
+        let subject = &input.items[0];
         ui.menu_button(EXTRA_LABEL, |ui| {
             for item in input.extras {
-                if ui.button(&item.name).clicked() {
+                if ui.button(item.display_name(subject)).clicked() {
                     *action = Some(MenuAction::OpenExtra(item.clone()));
                 }
             }
         });
     }
     ui.separator();
-    pick(action, MenuAction::Cut, entry(ui, "Cut", "⌘X", true));
-    pick(action, MenuAction::Copy, entry(ui, "Copy", "⌘C", true));
+    pick(
+        action,
+        MenuAction::Cut,
+        entry(ui, "Cut", sc("⌘X", "Ctrl+X"), true),
+    );
+    pick(
+        action,
+        MenuAction::Copy,
+        entry(ui, "Copy", sc("⌘C", "Ctrl+C"), true),
+    );
     pick(
         action,
         MenuAction::CopyPath,
@@ -251,7 +286,7 @@ fn items(
     pick(
         action,
         MenuAction::Paste,
-        entry(ui, "Paste", "⌘V", input.can_paste),
+        entry(ui, "Paste", sc("⌘V", "Ctrl+V"), input.can_paste),
     );
     ui.separator();
     pick(
@@ -262,12 +297,12 @@ fn items(
     pick(
         action,
         MenuAction::Trash,
-        entry(ui, "Move to Trash", "⌘⌫", true),
+        entry(ui, "Move to Trash", sc("⌘⌫", "Del"), true),
     );
     pick(
         action,
         MenuAction::Delete,
-        entry(ui, "Delete permanently…", "⇧⌦", true),
+        entry(ui, "Delete permanently…", sc("⇧⌦", "Shift+Del"), true),
     );
     ui.separator();
     if input.folder {
@@ -277,21 +312,28 @@ fn items(
             MenuAction::Terminal,
             entry(ui, "Open terminal here", "", true),
         );
+        pick(
+            action,
+            MenuAction::ShowInSidebar,
+            entry(ui, "Show in Sidebar", "", true),
+        );
     }
     pick(
         action,
         MenuAction::Reveal,
-        entry(ui, "Show in Finder", "", true),
+        entry(ui, reveal_label(), "", true),
     );
-    pick(
-        action,
-        MenuAction::QuickLook,
-        entry(ui, "Quick Look", "Space", true),
-    );
+    if platform.supports_quick_look() {
+        pick(
+            action,
+            MenuAction::QuickLook,
+            entry(ui, "Quick Look", "Space", true),
+        );
+    }
     pick(
         action,
         MenuAction::Properties,
-        entry(ui, "Properties", "⌥↩", single),
+        entry(ui, "Properties", sc("⌥↩", "Alt+Enter"), single),
     );
 }
 
@@ -310,6 +352,11 @@ fn sidebar(ui: &mut egui::Ui, input: &MenuInput<'_>, action: &mut Option<MenuAct
         action,
         MenuAction::OpenInNewTab,
         entry(ui, "Open in new tab", "", true),
+    );
+    pick(
+        action,
+        MenuAction::OpenInNewWindow,
+        entry(ui, "Open in new window", "", true),
     );
     ui.separator();
     if let Some((index, count)) = input.favorite {
@@ -334,13 +381,13 @@ fn sidebar(ui: &mut egui::Ui, input: &MenuInput<'_>, action: &mut Option<MenuAct
     pick(
         action,
         MenuAction::Reveal,
-        entry(ui, "Show in Finder", "", true),
+        entry(ui, reveal_label(), "", true),
     );
     ui.separator();
     pick(
         action,
         MenuAction::Properties,
-        entry(ui, "Properties", "⌥↩", true),
+        entry(ui, "Properties", sc("⌥↩", "Alt+Enter"), true),
     );
 }
 
@@ -350,6 +397,11 @@ fn address(ui: &mut egui::Ui, input: &MenuInput<'_>, action: &mut Option<MenuAct
         action,
         MenuAction::OpenInNewTab,
         entry(ui, "Open in new tab", "", true),
+    );
+    pick(
+        action,
+        MenuAction::OpenInNewWindow,
+        entry(ui, "Open in new window", "", true),
     );
     ui.separator();
     pick(
@@ -361,12 +413,12 @@ fn address(ui: &mut egui::Ui, input: &MenuInput<'_>, action: &mut Option<MenuAct
     pick(
         action,
         MenuAction::Terminal,
-        entry(ui, "Open terminal here", "⌘⌥T", true),
+        entry(ui, "Open terminal here", sc("⌘⌥T", "Ctrl+Alt+T"), true),
     );
     pick(
         action,
         MenuAction::Reveal,
-        entry(ui, "Show in Finder", "", true),
+        entry(ui, reveal_label(), "", true),
     );
 }
 
@@ -374,33 +426,49 @@ fn background(ui: &mut egui::Ui, input: &MenuInput<'_>, action: &mut Option<Menu
     pick(
         action,
         MenuAction::NewFolder,
-        entry(ui, "New folder", "⌘⇧N", true),
+        entry(ui, "New folder", sc("⌘⇧N", "Ctrl+Shift+N"), true),
     );
     pick(
         action,
         MenuAction::Paste,
-        entry(ui, "Paste", "⌘V", input.can_paste),
+        entry(ui, "Paste", sc("⌘V", "Ctrl+V"), input.can_paste),
     );
+    if !input.extras.is_empty() {
+        let subject = &input.items[0];
+        ui.menu_button(EXTRA_LABEL, |ui| {
+            for item in input.extras {
+                if ui.button(item.display_name(subject)).clicked() {
+                    *action = Some(MenuAction::OpenExtra(item.clone()));
+                }
+            }
+        });
+    }
     ui.separator();
     pick(
         action,
         MenuAction::Refresh,
-        entry(ui, "Refresh", "⌘R", true),
+        entry(ui, "Refresh", sc("⌘R", "F5"), true),
     );
+    pin_entry(ui, input.pin, action);
     pick(
         action,
         MenuAction::Terminal,
-        entry(ui, "Open terminal here", "⌘⌥T", true),
+        entry(ui, "Open terminal here", sc("⌘⌥T", "Ctrl+Alt+T"), true),
+    );
+    pick(
+        action,
+        MenuAction::ShowInSidebar,
+        entry(ui, "Show in Sidebar", "", true),
     );
     pick(
         action,
         MenuAction::Reveal,
-        entry(ui, "Show in Finder", "", true),
+        entry(ui, reveal_label(), "", true),
     );
     ui.separator();
     pick(
         action,
         MenuAction::Properties,
-        entry(ui, "Properties", "⌥↩", true),
+        entry(ui, "Properties", sc("⌥↩", "Alt+Enter"), true),
     );
 }

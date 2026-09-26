@@ -2,17 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{
-    self, Align, Button, Id, Key, Layout, Sense, Stroke, StrokeKind, TextEdit, UiBuilder, vec2,
-};
+use eframe::egui::{self, Align, Button, Id, Key, Layout, Sense, TextEdit, UiBuilder, vec2};
 use explore_core::nav::{Crumb, breadcrumbs};
 use explore_platform::{Places, Platform};
 
+use crate::bar::{BAR_HEIGHT, paint_frame};
 use crate::dnd::{DropTargets, TargetKind};
 use crate::subdirs::{SubState, SubdirCache};
 use crate::text_menu;
 
-const BAR_HEIGHT: f32 = 28.0;
 pub const BAR_ID: &str = "address-bar";
 
 pub enum AddressAction {
@@ -80,14 +78,7 @@ impl AddressBar {
             ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::hover());
         // A fixed id so tests can find the bar.
         let bar = ui.interact(rect, Id::new(BAR_ID), Sense::click());
-        let visuals = ui.visuals();
-        ui.painter().rect(
-            rect,
-            4.0,
-            visuals.extreme_bg_color,
-            Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color),
-            StrokeKind::Inside,
-        );
+        paint_frame(ui, rect);
 
         // Left-aligned like Explorer; only when the path is too long do we right-align it
         // (and clip the left end) so the current folder stays visible.

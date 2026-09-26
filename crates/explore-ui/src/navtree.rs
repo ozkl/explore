@@ -3,7 +3,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Align2, CursorIcon, FontId, Rect, Sense, Shape, Stroke, pos2, vec2};
+use eframe::egui::{
+    self, Align, Align2, Color32, CursorIcon, FontId, Rect, Sense, Shape, Stroke, StrokeKind, pos2,
+    vec2,
+};
 use explore_platform::{IconSpec, Places};
 
 use crate::dnd::{DropTargets, TargetKind};
@@ -25,6 +28,9 @@ enum Chevron {
 struct RowStyle {
     depth: usize,
     selected: bool,
+    /// "Show in Sidebar" pointed at this row: outlined, distinct from `selected` (which means
+    /// "this is the open folder").
+    highlighted: bool,
     chevron: Chevron,
     /// The row can be dragged (a favorite being reordered).
     draggable: bool,
@@ -75,6 +81,12 @@ pub struct NavTree {
     expanded: HashSet<PathBuf>,
     /// The favorite currently being dragged to a new place.
     dragging: Option<PathBuf>,
+    /// Set by "Show in Sidebar"; outlined until the user clicks a row in the tree.
+    highlighted: Option<PathBuf>,
+    /// Set alongside `highlighted`: scrolled into view the next time its row is drawn, then
+    /// cleared. Kept pending across frames (not one-shot) because an ancestor's subfolder
+    /// listing may still be loading, so the row may not exist yet on the frame this is set.
+    scroll_to: Option<PathBuf>,
     /// Where each favorite row was drawn last frame (tests aim their mouse with this).
     #[cfg(test)]
     pub(crate) favorite_rows: Vec<(PathBuf, Rect)>,
@@ -99,6 +111,20 @@ impl NavTree {
         }
     }
 
+    /// "Show in Sidebar": expand `path`'s ancestors, then scroll to and outline its own row
+    /// once drawn (possibly a few frames from now, if a listing is still loading).
+    pub fn reveal_and_highlight(&mut self, path: &Path, cache: &mut SubdirCache) {
+        self.reveal(path, cache);
+        self.highlighted = Some(path.to_path_buf());
+        self.scroll_to = Some(path.to_path_buf());
+    }
+
+    /// Drop a "Show in Sidebar" highlight, if any (navigating anywhere releases it, not just
+    /// clicking a row in the tree itself).
+    pub fn dismiss_highlight(&mut self) {
+        self.highlighted = None;
+    }
+
     /// Open `path` in the tree (spring-loaded folders).
     pub fn expand(&mut self, path: &Path, cache: &mut SubdirCache) {
         self.expanded.insert(path.to_path_buf());
@@ -119,10 +145,12 @@ impl NavTree {
                         n.icons
                             .get(ui.ctx(), &IconSpec::Path(place.path.clone()), ICON_SIZE);
                     let selected = place.path == n.current;
+                    let highlighted = self.highlighted.as_deref() == Some(&place.path);
                     let dim = self.dragging.as_ref() == Some(&place.path);
                     let style = RowStyle {
                         depth: 0,
                         selected,
+                        highlighted,
                         chevron: Chevron::None,
                         draggable: true,
                         dim,
@@ -131,6 +159,7 @@ impl NavTree {
                     // Files can be dropped on a favorite too.
                     n.targets.add(row.rect, &place.path, TargetKind::Tree);
                     out.record(&row, &place.path);
+                    self.after_draw(ui, &place.path, &row);
                     if row.drag_started {
                         self.dragging = Some(place.path.clone());
                     }
@@ -159,6 +188,40 @@ impl NavTree {
     /// Abandon a favorite drag (Escape): nothing moves.
     pub fn cancel_drag(&mut self) {
         self.dragging = None;
+    }
+
+    /// The folder "Show in Sidebar" last pointed at, if its highlight hasn't been dismissed
+    /// yet by the user clicking a row.
+    #[cfg(test)]
+    pub(crate) fn highlighted(&self) -> Option<&PathBuf> {
+        self.highlighted.as_ref()
+    }
+
+    /// Whether a "Show in Sidebar" scroll is still waiting for its row to be drawn (e.g. an
+    /// ancestor's listing hasn't loaded yet).
+    #[cfg(test)]
+    pub(crate) fn scroll_pending(&self) -> Option<&PathBuf> {
+        self.scroll_to.as_ref()
+    }
+
+    /// Whether `path` is expanded — i.e. its children are shown (and, for a folder further
+    /// down, on their way to being reachable). Independent of anything actually having
+    /// loaded yet.
+    #[cfg(test)]
+    pub(crate) fn is_expanded(&self, path: &Path) -> bool {
+        self.expanded.contains(path)
+    }
+
+    /// Scrolls to `path`'s row if it's the pending "Show in Sidebar" target, and drops the
+    /// highlight once the user clicks a row (any row) in the tree normally again.
+    fn after_draw(&mut self, ui: &egui::Ui, path: &Path, row: &RowResult) {
+        if self.scroll_to.as_deref() == Some(path) {
+            ui.scroll_to_rect(row.rect, Some(Align::Center));
+            self.scroll_to = None;
+        }
+        if row.clicked {
+            self.highlighted = None;
+        }
     }
 
     /// While a favorite is being dragged: show where it would land, and report the move
@@ -231,12 +294,14 @@ impl NavTree {
         let style = RowStyle {
             depth,
             selected: path == n.current,
+            highlighted: self.highlighted.as_deref() == Some(path),
             chevron,
             draggable: false,
             dim: false,
         };
         let row = draw_row(ui, name, icon, style);
         n.targets.add(row.rect, path, TargetKind::Tree);
+        self.after_draw(ui, path, &row);
         if row.chevron_clicked {
             if expanded {
                 self.expanded.remove(path);
@@ -285,6 +350,7 @@ fn draw_row(
     let RowStyle {
         depth,
         selected,
+        highlighted,
         chevron,
         draggable,
         dim,
@@ -313,6 +379,17 @@ fn draw_row(
             painter.rect_filled(rect, 4.0, visuals.selection.bg_fill);
         } else if response.hovered() {
             painter.rect_filled(rect, 4.0, visuals.widgets.hovered.weak_bg_fill);
+        }
+        if highlighted && !selected {
+            // Outlined, not filled: distinct from `selected` ("this is the open folder") —
+            // this one is just where "Show in Sidebar" pointed.
+            painter.rect(
+                rect,
+                4.0,
+                Color32::TRANSPARENT,
+                Stroke::new(1.5, visuals.selection.stroke.color),
+                StrokeKind::Inside,
+            );
         }
         if chevron != Chevron::None {
             let c = chevron_rect.center();

@@ -1,0 +1,22 @@
+[package]
+name = "explore-platform-linux"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dirs.workspace = true
+explore-core.workspace = true
+explore-platform.workspace = true
+notify.workspace = true
+raw-window-handle.workspace = true
+trash.workspace = true
+x11rb.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies.arboard]
+workspace = true
+features = ["wayland-data-control"]
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3"

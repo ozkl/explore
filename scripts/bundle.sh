@@ -13,6 +13,10 @@ profile=release
 cargo_flag=--release
 if [ "${1:-}" = "--debug" ]; then profile=debug; cargo_flag=; fi
 
+# The window/Dock icon is embedded in the binary, so refresh it before compiling. The output is
+# deterministic, so this changes the tracked file only when make_icon.py itself changed.
+python3 scripts/make_icon.py --png crates/explore-app/assets/icon.png
+
 cargo build $cargo_flag -p explore-app
 
 app=target/bundle/Explore.app
@@ -21,7 +25,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "target/$profile/explore" "$app/Contents/MacOS/Explore"
 cp LICENSE "$app/Contents/Resources/LICENSE"
 
-# Icon: draw the PNGs, then let macOS assemble the .icns.
+# The bundle icon (what macOS shows for the app when it isn't running): draw the PNGs, then
+# let macOS assemble the .icns.
 iconset="$(mktemp -d)/Explore.iconset"
 python3 scripts/make_icon.py "$iconset"
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Explore.icns"

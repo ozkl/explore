@@ -18,6 +18,15 @@ pub enum SortKey {
 pub struct SortSpec {
     pub key: SortKey,
     pub ascending: bool,
+    /// Keep folders above files, whatever the sort. When off, folders and files are ordered
+    /// together by the sort key. Settings saved before this existed have no such key, and
+    /// folders were always first then, so a missing one means on.
+    #[serde(default = "folders_first_by_default")]
+    pub folders_first: bool,
+}
+
+fn folders_first_by_default() -> bool {
+    true
 }
 
 impl Default for SortSpec {
@@ -25,6 +34,7 @@ impl Default for SortSpec {
         Self {
             key: SortKey::Name,
             ascending: true,
+            folders_first: true,
         }
     }
 }
@@ -37,20 +47,28 @@ impl SortSpec {
             Self {
                 key,
                 ascending: !self.ascending,
+                ..self
             }
         } else {
             Self {
                 key,
                 ascending: true,
+                ..self
             }
         }
     }
 }
 
-/// Sort in place. Folders always come first; direction only applies within each group.
+/// Sort in place. With `folders_first`, folders come first and the direction only applies
+/// within each group; without it, everything is ordered together.
 pub fn sort_entries(entries: &mut [FileEntry], spec: SortSpec) {
     entries.sort_by(|a, b| {
-        (!a.is_folder()).cmp(&!b.is_folder()).then_with(|| {
+        let groups = if spec.folders_first {
+            (!a.is_folder()).cmp(&!b.is_folder())
+        } else {
+            Ordering::Equal
+        };
+        groups.then_with(|| {
             let ord = match spec.key {
                 SortKey::Name => natural_cmp(&a.name, &b.name),
                 SortKey::Modified => a
@@ -162,9 +180,78 @@ mod tests {
             SortSpec {
                 key: SortKey::Name,
                 ascending: false,
+                ..SortSpec::default()
             },
         );
         assert_eq!(names(&v), ["z", "m", "b", "a"]);
+    }
+
+    #[test]
+    fn without_folders_first_files_and_folders_are_ordered_together() {
+        let mixed = |ascending| SortSpec {
+            ascending,
+            folders_first: false,
+            ..SortSpec::default()
+        };
+        let mut v = vec![file("b", 1, 1), dir("z"), file("a", 2, 2), dir("m")];
+        sort_entries(&mut v, mixed(true));
+        assert_eq!(
+            names(&v),
+            ["a", "b", "m", "z"],
+            "by name, folders among the files"
+        );
+        sort_entries(&mut v, mixed(false));
+        assert_eq!(names(&v), ["z", "m", "b", "a"]);
+
+        // Other keys mix them too: a folder's date is compared like a file's.
+        let mut v = vec![file("f-old", 1, 10), dir("d-mid"), file("f-new", 1, 30)];
+        v[1].modified = Some(UNIX_EPOCH + Duration::from_secs(20));
+        sort_entries(
+            &mut v,
+            SortSpec {
+                key: SortKey::Modified,
+                ..mixed(true)
+            },
+        );
+        assert_eq!(names(&v), ["f-old", "d-mid", "f-new"]);
+        sort_entries(&mut v, SortSpec::default());
+        assert_eq!(
+            names(&v),
+            ["d-mid", "f-new", "f-old"],
+            "and folders first puts it back"
+        );
+    }
+
+    #[test]
+    fn a_header_click_keeps_the_folders_first_choice() {
+        let mixed = SortSpec {
+            folders_first: false,
+            ..SortSpec::default()
+        };
+        assert!(!mixed.toggled(SortKey::Name).folders_first, "same column");
+        assert!(
+            !mixed.toggled(SortKey::Size).folders_first,
+            "another column"
+        );
+    }
+
+    #[test]
+    fn a_saved_sort_without_the_key_means_folders_first() {
+        let old: SortSpec = serde_json::from_str(r#"{"key": "Size", "ascending": false}"#).unwrap();
+        assert_eq!(
+            old,
+            SortSpec {
+                key: SortKey::Size,
+                ascending: false,
+                folders_first: true,
+            }
+        );
+        let off = SortSpec {
+            folders_first: false,
+            ..SortSpec::default()
+        };
+        let round: SortSpec = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert_eq!(round, off);
     }
 
     #[test]
@@ -172,7 +259,7 @@ mod tests {
         let mut v = vec![file("a", 30, 1), file("b", 10, 3), file("c", 20, 2)];
         let spec = |key| SortSpec {
             key,
-            ascending: true,
+            ..SortSpec::default()
         };
         sort_entries(&mut v, spec(SortKey::Size));
         assert_eq!(names(&v), ["b", "c", "a"]);

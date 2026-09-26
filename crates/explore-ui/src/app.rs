@@ -9,7 +9,7 @@ use explore_core::context_menu::{ContextMenuFile, ExtraItem};
 use explore_core::listing::{SortKey, SortSpec};
 use explore_core::nav::{expand_tilde, format_size};
 use explore_core::settings::{Settings, ViewMode};
-use explore_platform::{HasWindowHandle, Place, Places, Platform, QuickLookHandle};
+use explore_platform::{HasWindowHandle, Place, Places, Platform, QuickLookHandle, WindowArgs};
 
 use crate::Repaint;
 use crate::actions::Actions;
@@ -28,6 +28,7 @@ use crate::navtree::{NavCtx, NavOutput, NavTree};
 use crate::preview::PreviewPane;
 use crate::properties::PropertiesWindow;
 use crate::search_box::SearchBox;
+use crate::shortcut_label::sc;
 use crate::subdirs::SubdirCache;
 use crate::tabs::{self, Tab, TabAction, TabSlot};
 use crate::{fonts, grid};
@@ -124,12 +125,15 @@ impl ExploreApp {
         Self::build(platform, ctx, start, Settings::default(), None)
     }
 
-    /// The real app: settings are restored from, and saved to, the platform's config folder.
+    /// The real app: settings are restored from the platform's config folder, and saved back
+    /// there when `persist` is set. Extra windows don't persist, so they can't overwrite the
+    /// first window's session.
     pub fn open(
         platform: Arc<dyn Platform>,
         ctx: egui::Context,
         start: Option<PathBuf>,
         settings: Settings,
+        persist: bool,
     ) -> Self {
         let dir = platform.config_dir();
         let (context_menu, warning) = ContextMenuFile::load(dir.join("context-menu.json"));
@@ -138,7 +142,7 @@ impl ExploreApp {
             ctx,
             start,
             settings,
-            Some(dir.join("settings.json")),
+            persist.then(|| dir.join("settings.json")),
         );
         app.context_menu = context_menu;
         if let Some(warning) = warning {
@@ -227,8 +231,8 @@ impl ExploreApp {
             base_places,
             favorites,
             subdirs: SubdirCache::new(platform.clone(), repaint.clone()),
-            icons: IconCache::new(platform.clone()),
-            thumbs: ThumbCache::new(platform.clone()),
+            icons: IconCache::new(platform.clone(), repaint.clone()),
+            thumbs: ThumbCache::new(platform.clone(), repaint.clone()),
             tree: NavTree::default(),
             address: AddressBar::default(),
             menu: None,
@@ -255,6 +259,15 @@ impl ExploreApp {
 
     // ----- settings -----------------------------------------------------------------
 
+    /// The app and args for "Open terminal here" in `dir`, from `self.saved.terminal`
+    /// (`None` when the platform's own default terminal should be used instead).
+    fn terminal_command(&self, dir: &Path) -> (Option<&str>, Vec<String>) {
+        match &self.saved.terminal {
+            Some(t) => (Some(t.command.as_str()), t.argv(dir)),
+            None => (None, Vec::new()),
+        }
+    }
+
     fn current_settings(&self, ctx: &egui::Context) -> Settings {
         Settings {
             show_hidden: self.browser.show_hidden(),
@@ -276,6 +289,9 @@ impl ExploreApp {
                 .collect(),
             active_tab: self.active,
             favorites: Some(self.favorites.clone()),
+            // No in-app UI changes this; it just carries forward whatever was loaded (or
+            // hand-edited into settings.json) so saving never wipes it out.
+            terminal: self.saved.terminal.clone(),
             pinned: Vec::new(),
             favorite_order: Vec::new(),
         }
@@ -319,8 +335,8 @@ impl ExploreApp {
             menu::start(ctx);
             self.menu = Some(next);
         }
-        self.icons.begin_frame();
-        self.thumbs.begin_frame();
+        self.icons.begin_frame(ctx);
+        self.thumbs.begin_frame(ctx);
         self.actions.begin_frame();
         let listing_changed = self.browser.poll();
         if let Some(notice) = self.browser.take_reveal_notice() {
@@ -347,6 +363,7 @@ impl ExploreApp {
             self.synced_dir = dir.to_path_buf();
             self.rename = None;
             self.tree.reveal(&self.synced_dir, &mut self.subdirs);
+            self.tree.dismiss_highlight();
         } else if listing_changed {
             // The folder's contents changed on disk; keep the tree's view of it fresh.
             self.subdirs.reload(&self.synced_dir);
@@ -479,8 +496,13 @@ impl ExploreApp {
         if k.find {
             self.search.focus = true;
         }
+        if k.new_window {
+            self.open_new_window(ctx, self.browser.dir().to_path_buf());
+        }
         if k.terminal {
-            let r = self.platform.open_terminal(self.browser.dir());
+            let dir = self.browser.dir();
+            let (app, args) = self.terminal_command(dir);
+            let r = self.platform.open_terminal(dir, app, &args);
             if let Err(e) = r {
                 self.actions.fail(e.to_string());
             }
@@ -632,6 +654,9 @@ impl ExploreApp {
             self.quick_look = None; // dropping the handle closes the preview
             return;
         }
+        if !self.platform.supports_quick_look() {
+            return;
+        }
         let paths = self.browser.selected_paths();
         if paths.is_empty() {
             return;
@@ -728,13 +753,15 @@ impl ExploreApp {
             }
         };
         // Remember what was right-clicked: the menu acts on this, not on a later selection.
+        // The background is a click on the folder itself, so it acts like a single
+        // selected folder (lets it offer Pin to sidebar and folder `Extra` entries).
         let paths = if target == Target::Items {
             self.browser.selected_paths()
         } else {
-            Vec::new()
+            vec![self.browser.dir().to_path_buf()]
         };
-        let folder = matches!(self.browser.selected_entries().as_slice(), [e] if e.is_folder())
-            && target == Target::Items;
+        let folder = target == Target::Background
+            || matches!(self.browser.selected_entries().as_slice(), [e] if e.is_folder());
         let package = matches!(self.browser.selected_entries().as_slice(), [e] if e.is_package)
             && target == Target::Items;
         self.replace_menu(
@@ -751,6 +778,24 @@ impl ExploreApp {
     /// Right-click on the address bar: always reachable, however full the folder is.
     fn open_address_menu(&mut self, ctx: &egui::Context, path: PathBuf, pos: egui::Pos2) {
         self.replace_menu(ctx, MenuState::new(pos, Target::Address, vec![path], true));
+    }
+
+    /// Show `dir` in a new window: another copy of the app, offset from this window so it
+    /// doesn't land exactly on top of it. The copy reads the saved settings but never writes
+    /// them, so the windows can't overwrite each other's session.
+    fn open_new_window(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        const CASCADE: f32 = 30.0;
+        let position = ctx
+            .input(|i| i.viewport().outer_rect)
+            .map(|r| [r.min.x + CASCADE, r.min.y + CASCADE]);
+        let args = WindowArgs {
+            start: Some(dir),
+            position,
+            secondary: true,
+        };
+        if let Err(e) = self.platform.open_new_window(&args) {
+            self.actions.fail(e.to_string());
+        }
     }
 
     /// Show `new`. If a menu is already open, close it now and open `new` on the next frame:
@@ -785,8 +830,9 @@ impl ExploreApp {
             .filter(|_| target == Target::Sidebar)
             .and_then(|p| self.places.favorites.iter().position(|f| &f.path == p))
             .map(|i| (i, self.places.favorites.len()));
-        let extras: &[ExtraItem] = match paths.as_slice() {
-            [one] if target == Target::Items => self.context_menu.menu().items_for(one, folder),
+        let extras: &[ExtraItem] = match (target, paths.as_slice()) {
+            (Target::Items, [one]) => self.context_menu.menu().items_for(one, folder),
+            (Target::Background, _) => self.context_menu.menu().folder_background_items(),
             _ => &[],
         };
         let input = MenuInput {
@@ -836,6 +882,11 @@ impl ExploreApp {
                     self.browser.navigate(package);
                 }
             }
+            MenuAction::OpenInNewWindow => {
+                if let Some(dir) = subject {
+                    self.open_new_window(ctx, dir);
+                }
+            }
             MenuAction::OpenInNewTab => {
                 if let Some(dir) = subject {
                     self.new_tab(dir);
@@ -878,11 +929,16 @@ impl ExploreApp {
                 let r = self.platform.reveal(&path);
                 fail(self, r);
             }
+            MenuAction::ShowInSidebar => {
+                let path = subject.unwrap_or_else(|| self.browser.dir().to_path_buf());
+                self.tree.reveal_and_highlight(&path, &mut self.subdirs);
+            }
             MenuAction::Terminal => {
                 let dir = subject
                     .filter(|p| p.is_dir())
                     .unwrap_or_else(|| self.browser.dir().to_path_buf());
-                let r = self.platform.open_terminal(&dir);
+                let (app, args) = self.terminal_command(&dir);
+                let r = self.platform.open_terminal(&dir, app, &args);
                 fail(self, r);
             }
             MenuAction::QuickLook => self.toggle_quick_look(),
@@ -953,8 +1009,10 @@ impl ExploreApp {
                 b.refresh();
             }
 
-            let search_width = 210.0;
-            let bar_width = (ui.available_width() - search_width - 12.0).max(200.0);
+            // The search box fills whatever the address bar leaves, out to the right edge.
+            let bar_width =
+                (ui.available_width() - crate::search_box::WIDTH - ui.spacing().item_spacing.x)
+                    .max(200.0);
             let action = ui
                 .allocate_ui_with_layout(
                     vec2(bar_width, 28.0),
@@ -996,27 +1054,31 @@ impl ExploreApp {
             let one_selected = self.browser.selection_len() == 1;
             let can_paste = self.actions.can_paste();
 
-            if ui.button("New folder").on_hover_text("⌘⇧N").clicked() {
+            if ui
+                .button("New folder")
+                .on_hover_text(sc("⌘⇧N", "Ctrl+Shift+N"))
+                .clicked()
+            {
                 self.new_folder();
             }
             ui.separator();
             if ui
                 .add_enabled(has_selection, egui::Button::new("Cut"))
-                .on_hover_text("⌘X")
+                .on_hover_text(sc("⌘X", "Ctrl+X"))
                 .clicked()
             {
                 self.actions.cut(self.browser.selected_paths());
             }
             if ui
                 .add_enabled(has_selection, egui::Button::new("Copy"))
-                .on_hover_text("⌘C")
+                .on_hover_text(sc("⌘C", "Ctrl+C"))
                 .clicked()
             {
                 self.actions.copy(self.browser.selected_paths());
             }
             if ui
                 .add_enabled(can_paste, egui::Button::new("Paste"))
-                .on_hover_text("⌘V")
+                .on_hover_text(sc("⌘V", "Ctrl+V"))
                 .clicked()
             {
                 self.actions.paste(self.browser.dir());
@@ -1030,7 +1092,10 @@ impl ExploreApp {
             }
             if ui
                 .add_enabled(has_selection, egui::Button::new("Delete"))
-                .on_hover_text("Move to Trash (⌘⌫ or Fn-Delete). Add Shift to delete permanently.")
+                .on_hover_text(format!(
+                    "Move to Trash ({}). Add Shift to delete permanently.",
+                    sc("⌘⌫ or Fn-Delete", "Delete")
+                ))
                 .clicked()
             {
                 let paths = self.browser.selected_paths();
@@ -1039,7 +1104,9 @@ impl ExploreApp {
             let undo_label = self.actions.undo_label();
             let undo = ui.add_enabled(undo_label.is_some(), egui::Button::new("Undo"));
             if let Some(label) = &undo_label
-                && undo.on_hover_text(format!("Undo {label} (⌘Z)")).clicked()
+                && undo
+                    .on_hover_text(format!("Undo {label} ({})", sc("⌘Z", "Ctrl+Z")))
+                    .clicked()
             {
                 self.actions.undo(&mut self.browser);
             }
@@ -1073,11 +1140,27 @@ impl ExploreApp {
                     });
                     ui.close();
                 }
+                ui.separator();
+                // Off: files and folders are ordered together, as the sort key says.
+                let mut folders_first = sort.folders_first;
+                if ui.checkbox(&mut folders_first, "Folders first").clicked() {
+                    self.browser.set_sort(SortSpec {
+                        folders_first,
+                        ..sort
+                    });
+                    ui.close();
+                }
             });
             ui.menu_button("View", |ui| {
                 for (label, mode) in [
-                    ("Details  ⌘⌥1", ViewMode::Details),
-                    ("Icons  ⌘⌥2", ViewMode::Icons),
+                    (
+                        format!("Details  {}", sc("⌘⌥1", "Ctrl+Alt+1")),
+                        ViewMode::Details,
+                    ),
+                    (
+                        format!("Icons  {}", sc("⌘⌥2", "Ctrl+Alt+2")),
+                        ViewMode::Icons,
+                    ),
                 ] {
                     if ui.radio(self.view == mode, label).clicked() {
                         self.view = mode;
@@ -1088,13 +1171,13 @@ impl ExploreApp {
             let mut show_hidden = self.browser.show_hidden();
             if ui
                 .checkbox(&mut show_hidden, "Show hidden")
-                .on_hover_text("⌘⇧.")
+                .on_hover_text(sc("⌘⇧.", "Ctrl+Shift+."))
                 .changed()
             {
                 self.browser.toggle_hidden();
             }
             ui.checkbox(&mut self.preview_open, "Preview")
-                .on_hover_text("⌥P");
+                .on_hover_text(sc("⌥P", "Alt+P"));
         });
     }
 
@@ -1409,6 +1492,7 @@ fn nav_button(ui: &mut egui::Ui, arrow: Arrow, enabled: bool, tooltip: &str) -> 
 #[cfg(test)]
 mod tests {
     use eframe::egui::{Event, Key, Modifiers, RawInput};
+    use explore_core::settings::TerminalConfig;
 
     use super::*;
     use crate::testing::FakePlatform;
@@ -1600,7 +1684,27 @@ mod tests {
         tempfile::TempDir,
         Arc<FakePlatform>,
     ) {
-        let dir = tempfile::tempdir().unwrap();
+        app_on_files_in(tempfile::tempdir().unwrap())
+    }
+
+    /// A folder with a very short path. A temp dir under `/var/folders` has a long path with a
+    /// random name, whose breadcrumbs sometimes overflow the address bar (and are then laid
+    /// out right to left); tests that click at fixed places along the bar need this instead.
+    fn short_temp_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("x")
+            .tempdir_in("/tmp")
+            .unwrap()
+    }
+
+    fn app_on_files_in(
+        dir: tempfile::TempDir,
+    ) -> (
+        ExploreApp,
+        egui::Context,
+        tempfile::TempDir,
+        Arc<FakePlatform>,
+    ) {
         std::fs::write(dir.path().join("a.txt"), "a").unwrap();
         std::fs::write(dir.path().join("b.txt"), "b").unwrap();
         std::fs::create_dir(dir.path().join("d")).unwrap();
@@ -2406,7 +2510,7 @@ mod tests {
         app.run_menu_action(&ctx, MenuAction::Terminal, Target::Background, Vec::new());
         assert_eq!(
             *platform.terminals.lock().unwrap(),
-            [dir.path().to_path_buf()]
+            [(dir.path().to_path_buf(), None, Vec::<String>::new())]
         );
 
         // "Terminal here" on a selected folder opens that folder.
@@ -2418,8 +2522,109 @@ mod tests {
             app.browser.selected_paths(),
         );
         assert_eq!(
+            platform
+                .terminals
+                .lock()
+                .unwrap()
+                .last()
+                .map(|(p, _, _)| p.clone()),
+            Some(dir.path().join("d"))
+        );
+    }
+
+    #[test]
+    fn a_configured_terminal_apps_args_are_passed_through_exactly_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let settings = Settings {
+            terminal: Some(TerminalConfig {
+                command: "kitty".into(),
+                args: vec!["--working-directory".into(), "{path}".into()],
+            }),
+            ..Settings::default()
+        };
+        let ctx = egui::Context::default();
+        let mut app = ExploreApp::build(
+            platform.clone(),
+            ctx.clone(),
+            Some(dir.path().to_path_buf()),
+            settings,
+            None,
+        );
+        app.run_menu_action(&ctx, MenuAction::Terminal, Target::Background, Vec::new());
+        assert_eq!(
             platform.terminals.lock().unwrap().last(),
-            Some(&dir.path().join("d"))
+            Some(&(
+                dir.path().to_path_buf(),
+                Some("kitty".into()),
+                vec![
+                    "--working-directory".to_string(),
+                    dir.path().display().to_string()
+                ]
+            ))
+        );
+    }
+
+    #[test]
+    fn a_configured_terminal_app_with_no_args_gets_none_not_a_default() {
+        // No implicit "--working-directory" injected: this is the config author's job, the
+        // same as context-menu.json entries never having placeholders added for them.
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let settings = Settings {
+            terminal: Some(TerminalConfig {
+                command: "kitty".into(),
+                args: Vec::new(),
+            }),
+            ..Settings::default()
+        };
+        let ctx = egui::Context::default();
+        let mut app = ExploreApp::build(
+            platform.clone(),
+            ctx.clone(),
+            Some(dir.path().to_path_buf()),
+            settings,
+            None,
+        );
+        app.run_menu_action(&ctx, MenuAction::Terminal, Target::Background, Vec::new());
+        assert_eq!(
+            platform.terminals.lock().unwrap().last(),
+            Some(&(dir.path().to_path_buf(), Some("kitty".into()), Vec::new()))
+        );
+    }
+
+    #[test]
+    fn configured_terminal_args_override_the_default_flag_and_order() {
+        // Some terminals want a different flag, or {path} somewhere other than last.
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let settings = Settings {
+            terminal: Some(TerminalConfig {
+                command: "kitty".into(),
+                args: vec!["-d".into(), "{path}".into(), "--hold".into()],
+            }),
+            ..Settings::default()
+        };
+        let ctx = egui::Context::default();
+        let mut app = ExploreApp::build(
+            platform.clone(),
+            ctx.clone(),
+            Some(dir.path().to_path_buf()),
+            settings,
+            None,
+        );
+        app.run_menu_action(&ctx, MenuAction::Terminal, Target::Background, Vec::new());
+        assert_eq!(
+            platform.terminals.lock().unwrap().last(),
+            Some(&(
+                dir.path().to_path_buf(),
+                Some("kitty".into()),
+                vec![
+                    "-d".to_string(),
+                    dir.path().display().to_string(),
+                    "--hold".to_string()
+                ]
+            ))
         );
     }
 
@@ -2539,6 +2744,23 @@ mod tests {
     }
 
     #[test]
+    fn quick_look_is_hidden_and_inert_when_the_platform_does_not_support_it() {
+        let (mut app, ctx, _dir, platform) = app_on_files_with_platform();
+        *platform.quick_look_unsupported.lock().unwrap() = true;
+
+        let labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        assert!(!labels.contains(&"Quick Look".into()), "{labels:?}");
+
+        app.browser.click(row_of(&app, "a.txt"), false, false);
+        app.toggle_quick_look();
+        assert!(
+            platform.quick_looks.lock().unwrap().is_empty(),
+            "Space must do nothing, not fail with a notice"
+        );
+        assert!(app.quick_look.is_none());
+    }
+
+    #[test]
     fn a_properties_window_opens_once_per_item_and_renders() {
         let (mut app, ctx, dir) = app_on_files();
         app.browser.click(row_of(&app, "a.txt"), false, false);
@@ -2644,6 +2866,7 @@ mod tests {
             sort: SortSpec {
                 key: SortKey::Size,
                 ascending: false,
+                folders_first: false,
             },
             view: ViewMode::Icons,
             preview_pane: true,
@@ -2657,6 +2880,10 @@ mod tests {
         assert_eq!(app.view, ViewMode::Icons);
         assert!(app.preview_open && app.browser.show_hidden());
         assert_eq!(app.browser.sort().key, SortKey::Size);
+        assert!(
+            !app.browser.sort().folders_first,
+            "the folders-first choice is restored too"
+        );
         assert_eq!(
             app.tabs.len(),
             2,
@@ -3173,7 +3400,15 @@ mod tests {
         );
 
         app.run_menu_action(&ctx, MenuAction::Terminal, Target::Sidebar, vec![d.clone()]);
-        assert_eq!(platform.terminals.lock().unwrap().last(), Some(&d));
+        assert_eq!(
+            platform
+                .terminals
+                .lock()
+                .unwrap()
+                .last()
+                .map(|(p, _, _)| p.clone()),
+            Some(d.clone())
+        );
         app.run_menu_action(
             &ctx,
             MenuAction::OpenInNewTab,
@@ -3192,7 +3427,7 @@ mod tests {
 
     #[test]
     fn right_clicking_the_empty_address_bar_offers_terminal_for_the_current_folder() {
-        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let (mut app, ctx, dir, platform) = app_on_files_in(short_temp_dir());
         frames(&mut app, &ctx, 3);
         let bar = address_bar_rect(&ctx);
         // The far right of the bar is past the last crumb.
@@ -3207,13 +3442,13 @@ mod tests {
         app.run_menu_action(&ctx, MenuAction::Terminal, target, paths);
         assert_eq!(
             *platform.terminals.lock().unwrap(),
-            [dir.path().to_path_buf()]
+            [(dir.path().to_path_buf(), None, Vec::<String>::new())]
         );
     }
 
     #[test]
     fn right_clicking_a_crumb_acts_on_that_folder_not_the_current_one() {
-        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let (mut app, ctx, dir, platform) = app_on_files_in(short_temp_dir());
         frames(&mut app, &ctx, 3);
         let bar = address_bar_rect(&ctx);
         let first = explore_core::nav::breadcrumbs(dir.path())[0].path.clone();
@@ -3225,7 +3460,15 @@ mod tests {
 
         let (paths, target) = (menu.paths().to_vec(), menu.target());
         app.run_menu_action(&ctx, MenuAction::Terminal, target, paths.clone());
-        assert_eq!(platform.terminals.lock().unwrap().last(), Some(&first));
+        assert_eq!(
+            platform
+                .terminals
+                .lock()
+                .unwrap()
+                .last()
+                .map(|(p, _, _)| p.clone()),
+            Some(first.clone())
+        );
         app.run_menu_action(&ctx, MenuAction::Open, target, paths);
         settle(&mut app, &ctx);
         assert_eq!(app.browser.dir(), first, "Open goes to the crumb's folder");
@@ -3248,7 +3491,7 @@ mod tests {
         );
         assert_eq!(
             *platform.terminals.lock().unwrap(),
-            [dir.path().to_path_buf()]
+            [(dir.path().to_path_buf(), None, Vec::<String>::new())]
         );
         assert_eq!(app.tabs.len(), 1, "⌘⌥T is not ⌘T");
     }
@@ -3259,10 +3502,10 @@ mod tests {
         "extensions": {
             "TXT": [
                 {"name": "Edit in Zed", "command": "zed", "args": ["-n", "{path}"]},
-                {"name": "Word count", "command": "wc"}
+                {"name": "Word count", "command": "wc", "args": ["{path}"]}
             ]
         },
-        "folders": [{"name": "Open in VS Code", "command": "code"}]
+        "folder": [{"name": "Open in VS Code", "command": "code", "args": ["{path}"]}]
     }"#;
 
     fn with_extras(app: &mut ExploreApp, json: &str) {
@@ -3271,16 +3514,8 @@ mod tests {
         app.context_menu = ContextMenuFile::in_memory(menu);
     }
 
-    /// Right-click the row named `name` and return the menu's labels, top to bottom.
-    fn menu_labels_for(app: &mut ExploreApp, ctx: &egui::Context, name: &str) -> Vec<String> {
-        let row = row_of(app, name);
-        app.open_menu(
-            ctx,
-            ContextRequest {
-                row: Some(row),
-                pos: pos2(300.0, 200.0),
-            },
-        );
+    /// The text in the open menu, top to bottom.
+    fn open_menu_texts(app: &mut ExploreApp, ctx: &egui::Context) -> Vec<String> {
         frame(app, ctx);
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
@@ -3298,11 +3533,147 @@ mod tests {
         inside.into_iter().map(|(text, _)| text).collect()
     }
 
+    /// Right-click the row named `name` and return the menu's labels, top to bottom.
+    fn menu_labels_for(app: &mut ExploreApp, ctx: &egui::Context, name: &str) -> Vec<String> {
+        let row = row_of(app, name);
+        app.open_menu(
+            ctx,
+            ContextRequest {
+                row: Some(row),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        open_menu_texts(app, ctx)
+    }
+
+    /// Right-click empty space (the folder itself) and return the menu's labels, top to
+    /// bottom.
+    fn background_menu_labels(app: &mut ExploreApp, ctx: &egui::Context) -> Vec<String> {
+        app.open_menu(
+            ctx,
+            ContextRequest {
+                row: None,
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        open_menu_texts(app, ctx)
+    }
+
     fn position_of(labels: &[String], label: &str) -> usize {
         labels
             .iter()
             .position(|l| l == label)
             .unwrap_or_else(|| panic!("{label:?} is not in {labels:?}"))
+    }
+
+    #[test]
+    fn show_in_sidebar_is_offered_for_a_folder_row_and_the_background_but_not_a_file() {
+        let (mut app, ctx, _dir) = app_on_files();
+        let folder_labels = menu_labels_for(&mut app, &ctx, "d");
+        assert!(
+            folder_labels.contains(&"Show in Sidebar".into()),
+            "{folder_labels:?}"
+        );
+        let file_labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        assert!(
+            !file_labels.contains(&"Show in Sidebar".into()),
+            "a file has no place in the folder tree: {file_labels:?}"
+        );
+        let background_labels = background_menu_labels(&mut app, &ctx);
+        assert!(
+            background_labels.contains(&"Show in Sidebar".into()),
+            "{background_labels:?}"
+        );
+    }
+
+    #[test]
+    fn show_in_sidebar_expands_every_ancestor_and_highlights_the_folder() {
+        // FakePlatform has no disk-tree "Locations" of its own (see `places()`), so this
+        // checks the tree's internal expanded-set directly rather than a drawn row: ancestor
+        // expansion itself is synchronous and doesn't depend on any listing having loaded.
+        let (mut app, ctx, dir) = app_on_files();
+        let d = dir.path().join("d");
+        std::fs::create_dir(d.join("inner")).unwrap();
+        let inner = d.join("inner");
+
+        app.run_menu_action(
+            &ctx,
+            MenuAction::ShowInSidebar,
+            Target::Items,
+            vec![inner.clone()],
+        );
+        assert_eq!(app.tree.highlighted(), Some(&inner));
+        assert!(app.tree.is_expanded(&d), "inner's parent");
+        assert!(app.tree.is_expanded(dir.path()), "inner's grandparent");
+        assert!(
+            !app.tree.is_expanded(&inner),
+            "inner itself needs no expanding, only its ancestors"
+        );
+    }
+
+    #[test]
+    fn show_in_sidebar_scrolls_to_and_highlights_a_pinned_favorite() {
+        let (mut app, ctx, dir) = app_on_files();
+        let d = dir.path().join("d");
+        app.toggle_pin(&d);
+        frame(&mut app, &ctx); // the favorite row exists to scroll to
+
+        app.run_menu_action(
+            &ctx,
+            MenuAction::ShowInSidebar,
+            Target::Items,
+            vec![d.clone()],
+        );
+        assert_eq!(app.tree.highlighted(), Some(&d));
+        frame(&mut app, &ctx); // the row is drawn, so the pending scroll resolves
+        assert_eq!(
+            app.tree.scroll_pending(),
+            None,
+            "the favorite row was found and scrolled to"
+        );
+    }
+
+    #[test]
+    fn clicking_a_tree_row_dismisses_the_show_in_sidebar_highlight() {
+        let (mut app, ctx, dir) = app_on_files();
+        let d = dir.path().join("d");
+        app.toggle_pin(&d);
+        frame(&mut app, &ctx);
+
+        app.run_menu_action(
+            &ctx,
+            MenuAction::ShowInSidebar,
+            Target::Items,
+            vec![d.clone()],
+        );
+        frame(&mut app, &ctx);
+        assert_eq!(app.tree.highlighted(), Some(&d));
+
+        // Any tree click, not just navigating into the highlighted folder itself, dismisses
+        // it: the Home favorite is the simplest to click.
+        let home_row = app.tree.favorite_rows[0].1.center();
+        click_at(&mut app, &ctx, home_row);
+        assert_eq!(app.tree.highlighted(), None);
+    }
+
+    #[test]
+    fn navigating_by_any_means_dismisses_the_show_in_sidebar_highlight() {
+        // Not just a tree click: opening a folder from the file list, a breadcrumb, Back — any
+        // navigation at all — should also release a highlight left over from elsewhere.
+        let (mut app, ctx, dir) = app_on_files();
+        let d = dir.path().join("d");
+        app.run_menu_action(
+            &ctx,
+            MenuAction::ShowInSidebar,
+            Target::Items,
+            vec![d.clone()],
+        );
+        frame(&mut app, &ctx);
+        assert_eq!(app.tree.highlighted(), Some(&d));
+
+        app.browser.navigate(d);
+        settle(&mut app, &ctx);
+        assert_eq!(app.tree.highlighted(), None);
     }
 
     #[test]
@@ -3327,7 +3698,7 @@ mod tests {
         // Entries exist, but only for other extensions and no folders.
         with_extras(
             &mut app,
-            r#"{"extensions": {"png": [{"name": "Edit", "command": "x"}]}}"#,
+            r#"{"extensions": {"png": [{"name": "Edit", "command": "x", "args": ["{path}"]}]}}"#,
         );
         for name in ["a.txt", "d"] {
             let labels = menu_labels_for(&mut app, &ctx, name);
@@ -3355,12 +3726,167 @@ mod tests {
 
         with_extras(
             &mut app,
-            r#"{"folders": [{"name": "Open in VS Code", "command": "code"}]}"#,
+            r#"{"folder": [{"name": "Open in VS Code", "command": "code", "args": ["{path}"]}]}"#,
         );
         let labels = menu_labels_for(&mut app, &ctx, "a.txt");
         assert!(
             !labels.contains(&"Extra".into()),
             "a file never gets the folder entries: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn the_background_menu_offers_pin_to_sidebar_for_the_folder_being_viewed() {
+        let (mut app, ctx, dir) = app_on_files();
+        let labels = background_menu_labels(&mut app, &ctx);
+        assert!(labels.contains(&"Pin to sidebar".into()), "{labels:?}");
+
+        app.toggle_pin(dir.path());
+        assert!(app.favorites.contains(&dir.path().to_path_buf()));
+        frame(&mut app, &ctx);
+        let labels = background_menu_labels(&mut app, &ctx);
+        assert!(
+            labels.contains(&"Unpin from sidebar".into()),
+            "already pinned: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn pinning_from_the_background_menu_pins_the_folder_being_viewed_not_a_selection() {
+        let (mut app, ctx, dir) = app_on_files();
+        // A selection existing beforehand must not leak into what the background click pins.
+        app.browser.click(row_of(&app, "d"), false, false);
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: None,
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        let action = app.menu.as_ref().unwrap();
+        assert_eq!(action.target(), Target::Background);
+        app.run_menu_action(&ctx, MenuAction::TogglePin, Target::Background, Vec::new());
+        assert!(app.favorites.contains(&dir.path().to_path_buf()));
+        assert!(!app.favorites.contains(&dir.path().join("d")));
+    }
+
+    const FOLDER_BACKGROUND_EXTRAS_JSON: &str = r#"{
+        "folder": [{"name": "Zip folder", "command": "zip", "args": ["{path}"]}],
+        "folderBackground": [{"name": "Open in VS Code", "command": "code", "args": ["{path}"]}]
+    }"#;
+
+    #[test]
+    fn the_background_menu_offers_the_folder_background_extra_entries() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let labels = background_menu_labels(&mut app, &ctx);
+        assert!(
+            !labels.contains(&"Extra".into()),
+            "nothing configured yet: {labels:?}"
+        );
+
+        with_extras(&mut app, FOLDER_BACKGROUND_EXTRAS_JSON);
+        let labels = background_menu_labels(&mut app, &ctx);
+        assert!(
+            position_of(&labels, "Paste") < position_of(&labels, "Extra"),
+            "{labels:?}"
+        );
+
+        app.run_menu_action(
+            &ctx,
+            MenuAction::OpenExtra(ExtraItem {
+                name: "Open in VS Code".into(),
+                command: "code".into(),
+                args: vec!["{path}".into()],
+            }),
+            Target::Background,
+            Vec::new(),
+        );
+        assert_eq!(
+            *platform.commands.lock().unwrap(),
+            [CommandSpec {
+                program: "code".into(),
+                args: vec![dir.path().display().to_string()],
+                cwd: dir.path().to_path_buf(),
+            }],
+            "the folder being viewed is the {{path}}, run from inside itself"
+        );
+    }
+
+    #[test]
+    fn folder_only_entries_do_not_leak_into_the_background_menu_and_vice_versa() {
+        let (mut app, ctx, _dir) = app_on_files();
+
+        // Only a "folder" entry configured (e.g. a zip made outside the folder, next to
+        // it) makes no sense as a background action while already inside that folder.
+        with_extras(
+            &mut app,
+            r#"{"folder": [{"name": "Zip folder", "command": "zip", "args": ["{path}"]}]}"#,
+        );
+        let labels = background_menu_labels(&mut app, &ctx);
+        assert!(
+            !labels.contains(&"Extra".into()),
+            "a folder-only entry isn't offered on its own background: {labels:?}"
+        );
+        let labels = menu_labels_for(&mut app, &ctx, "d");
+        assert!(labels.contains(&"Extra".into()), "{labels:?}");
+
+        // And the other way around: a folderBackground-only entry isn't offered on the folder row.
+        with_extras(
+            &mut app,
+            r#"{"folderBackground": [{"name": "Open in VS Code", "command": "code", "args": ["{path}"]}]}"#,
+        );
+        let labels = background_menu_labels(&mut app, &ctx);
+        assert!(labels.contains(&"Extra".into()), "{labels:?}");
+        let labels = menu_labels_for(&mut app, &ctx, "d");
+        assert!(
+            !labels.contains(&"Extra".into()),
+            "a background-only entry isn't offered when right-clicking the folder itself: \
+             {labels:?}"
+        );
+    }
+
+    #[test]
+    fn an_entry_that_forgot_the_path_is_reported_on_the_next_right_click() {
+        let (mut app, ctx, _dir) = app_on_files();
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path().join("context-menu.json");
+        let (file, _) = ContextMenuFile::load(path.clone());
+        app.context_menu = file;
+        std::fs::write(
+            &path,
+            r#"{"extensions": {"txt": [{"name": "Open in Zed", "command": "zed"}]}}"#,
+        )
+        .unwrap();
+        let labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        assert!(
+            labels.contains(&"Extra".into()),
+            "the entry still works: {labels:?}"
+        );
+        let notice = app.actions.notice().expect("the mistake is reported");
+        assert!(
+            notice.is_error
+                && notice.text.contains("{path}")
+                && notice.text.contains("Open in Zed"),
+            "{}",
+            notice.text
+        );
+    }
+
+    #[test]
+    fn a_star_entry_puts_extra_on_every_file_but_not_on_folders() {
+        let (mut app, ctx, _dir) = app_on_files();
+        with_extras(
+            &mut app,
+            r#"{"extensions": {"*": [{"name": "Open in Zed", "command": "zed", "args": ["{path}"]}]}}"#,
+        );
+        for file in ["a.txt", "b.txt"] {
+            let labels = menu_labels_for(&mut app, &ctx, file);
+            assert!(labels.contains(&"Extra".into()), "{file}: {labels:?}");
+        }
+        let labels = menu_labels_for(&mut app, &ctx, "d");
+        assert!(
+            !labels.contains(&"Extra".into()),
+            "folders have their own list: {labels:?}"
         );
     }
 
@@ -3735,6 +4261,150 @@ mod tests {
         );
     }
 
+    // ----- more than one window ----------------------------------------------------
+
+    #[test]
+    fn folders_offer_open_in_new_window_and_files_do_not() {
+        let (mut app, ctx, dir) = app_on_files();
+        let labels = menu_labels_for(&mut app, &ctx, "d");
+        assert!(
+            position_of(&labels, "Open in new tab") < position_of(&labels, "Open in new window"),
+            "{labels:?}"
+        );
+        let labels = menu_labels_for(&mut app, &ctx, "a.txt");
+        assert!(!labels.contains(&"Open in new window".into()), "{labels:?}");
+
+        // The sidebar and the address bar list folders too.
+        app.open_sidebar_menu(&ctx, dir.path().join("d"), pos2(80.0, 200.0));
+        assert!(open_menu_texts(&mut app, &ctx).contains(&"Open in new window".into()));
+        app.open_address_menu(&ctx, dir.path().to_path_buf(), pos2(400.0, 60.0));
+        frames(&mut app, &ctx, 3);
+        assert!(open_menu_texts(&mut app, &ctx).contains(&"Open in new window".into()));
+    }
+
+    #[test]
+    fn open_in_new_window_starts_another_copy_showing_that_folder() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let d = dir.path().join("d");
+        app.run_menu_action(
+            &ctx,
+            MenuAction::OpenInNewWindow,
+            Target::Items,
+            vec![d.clone()],
+        );
+        assert_eq!(
+            *platform.new_windows.lock().unwrap(),
+            [WindowArgs {
+                start: Some(d),
+                position: None,
+                secondary: true,
+            }],
+            "a secondary window, so it never overwrites this window's saved session"
+        );
+        assert_eq!(
+            app.browser.dir(),
+            dir.path(),
+            "this window stays where it was"
+        );
+    }
+
+    #[test]
+    fn cmd_n_opens_the_current_folder_in_a_new_window_offset_from_this_one() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        let mut input = RawInput {
+            events: vec![key(Key::N, CMD)],
+            modifiers: CMD,
+            ..RawInput::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .outer_rect = Some(Rect::from_min_size(pos2(200.0, 120.0), vec2(1100.0, 700.0)));
+        frame_with(&mut app, &ctx, input);
+        assert_eq!(
+            *platform.new_windows.lock().unwrap(),
+            [WindowArgs {
+                start: Some(dir.path().to_path_buf()),
+                position: Some([230.0, 150.0]),
+                secondary: true,
+            }],
+            "cascaded 30 points down and right so it doesn't hide this window"
+        );
+        assert_eq!(app.tabs.len(), 1, "not a new tab");
+        assert!(app.actions.notice().is_none());
+    }
+
+    #[test]
+    fn cmd_shift_n_still_makes_a_folder_and_opens_no_window() {
+        let (mut app, ctx, _dir, platform) = app_on_files_with_platform();
+        let mods = CMD | Modifiers::SHIFT;
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![key(Key::N, mods)],
+                modifiers: mods,
+                ..RawInput::default()
+            },
+        );
+        assert!(platform.new_windows.lock().unwrap().is_empty());
+        assert!(
+            app.rename.is_some(),
+            "the new folder is waiting to be named"
+        );
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_started_is_reported() {
+        let (mut app, ctx, dir, platform) = app_on_files_with_platform();
+        *platform.new_window_error.lock().unwrap() = Some("no such executable".into());
+        app.run_menu_action(
+            &ctx,
+            MenuAction::OpenInNewWindow,
+            Target::Items,
+            vec![dir.path().join("d")],
+        );
+        let notice = app.actions.notice().expect("the failure is reported");
+        assert!(notice.is_error && notice.text.contains("no such executable"));
+    }
+
+    #[test]
+    fn an_extra_window_shows_its_folder_but_never_saves_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            tabs: vec![elsewhere.path().to_path_buf(), dir.path().to_path_buf()],
+            ..Settings::default()
+        };
+        let ctx = egui::Context::default();
+        let platform = Arc::new(FakePlatform::default());
+
+        let extra = ExploreApp::open(
+            platform.clone(),
+            ctx.clone(),
+            Some(dir.path().to_path_buf()),
+            settings.clone(),
+            false,
+        );
+        assert!(
+            extra.settings_path.is_none(),
+            "an extra window writes nothing"
+        );
+        assert_eq!(
+            extra.browser.dir(),
+            dir.path(),
+            "it shows the folder it was asked for"
+        );
+        assert_eq!(extra.tabs.len(), 1, "not the saved tabs as well");
+
+        let first = ExploreApp::open(platform, ctx, None, settings, true);
+        assert!(
+            first.settings_path.is_some(),
+            "the first window keeps the session"
+        );
+    }
+
     #[test]
     fn built_in_favorites_can_be_removed_and_added_back_like_any_other() {
         let (mut app, ctx, _dir) = app_on_files();
@@ -3913,6 +4583,369 @@ mod tests {
             "clicking a menu entry must not commit or cancel the rename"
         );
         assert!(dir.path().join("a.txt").exists());
+    }
+
+    // ----- the search box looks like the address bar --------------------------------
+
+    /// The frame rectangles painted this frame (fill, border, corners), for a given screen size.
+    fn painted_frames(
+        app: &mut ExploreApp,
+        ctx: &egui::Context,
+        screen: egui::Vec2,
+    ) -> Vec<egui::epaint::RectShape> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Rect(r) => out.push(r.clone()),
+                _ => {}
+            }
+        }
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), screen)),
+            ..RawInput::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+        let mut shapes = Vec::new();
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut shapes));
+        shapes
+    }
+
+    fn search_frame_rect(ctx: &egui::Context) -> Rect {
+        ctx.read_response(egui::Id::new("search-frame"))
+            .expect("the search box was drawn")
+            .rect
+    }
+
+    #[test]
+    fn the_search_box_has_the_address_bars_frame_and_height_and_fills_to_the_right() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 3);
+        let bar = address_bar_rect(&ctx);
+        let search = search_frame_rect(&ctx);
+
+        assert_eq!(search.height(), bar.height(), "as tall as the address bar");
+        assert_eq!(search.top(), bar.top(), "on the same line");
+        assert!(
+            search.width() >= 200.0,
+            "roomy enough to type in: {search:?}"
+        );
+
+        let gap = search.left() - bar.right();
+        let spacing = ctx.global_style().spacing.item_spacing.x;
+        assert!(
+            (gap - spacing).abs() < 0.5,
+            "one normal gap between the two fields, got {gap}"
+        );
+        // Out to the toolbar's right edge (the window is 1100 wide; the panel has a small margin).
+        let right_gap = 1100.0 - search.right();
+        assert!(
+            (0.0..=16.0).contains(&right_gap),
+            "the search box should reach the right edge, but stops {right_gap} short"
+        );
+
+        // The same painted frame: fill, border and corners.
+        let shapes = painted_frames(&mut app, &ctx, vec2(1100.0, 700.0));
+        let frame_at = |r: Rect| {
+            shapes
+                .iter()
+                .find(|s| s.rect == r)
+                .unwrap_or_else(|| panic!("nothing was painted at {r:?}"))
+        };
+        let (a, s) = (frame_at(bar), frame_at(search));
+        assert_eq!(s.fill, a.fill, "same background");
+        assert_eq!(s.stroke, a.stroke, "same border");
+        assert_eq!(s.corner_radius, a.corner_radius, "same corners");
+        assert!(s.stroke.width > 0.0, "it has a border at all");
+    }
+
+    #[test]
+    fn clicking_the_search_boxs_padding_focuses_the_text() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 3);
+        let search = search_frame_rect(&ctx);
+        // The very left of the frame, before the text starts.
+        click_at(&mut app, &ctx, pos2(search.left() + 2.5, search.center().y));
+        frames(&mut app, &ctx, 2);
+        assert!(
+            ctx.memory(|m| m.has_focus(crate::search_box::id())),
+            "the click landed on the frame, so the text should have the keyboard"
+        );
+    }
+
+    #[test]
+    fn at_the_narrowest_window_both_fields_still_fit() {
+        let (mut app, ctx, _dir) = app_on_files();
+        let narrow = vec2(600.0, 400.0);
+        for _ in 0..3 {
+            painted_frames(&mut app, &ctx, narrow);
+        }
+        let bar = address_bar_rect(&ctx);
+        let search = search_frame_rect(&ctx);
+        assert!(bar.width() >= 190.0, "the address bar keeps room: {bar:?}");
+        assert!(
+            search.width() >= 150.0,
+            "so does the search box: {search:?}"
+        );
+        assert!(search.left() >= bar.right(), "they don't overlap");
+        assert!(search.right() <= narrow.x, "and neither leaves the window");
+    }
+
+    // ----- column headers: the whole cell is the button ------------------------------
+
+    fn header_rect(ctx: &egui::Context, label: &str) -> Rect {
+        ctx.read_response(crate::details::header_id(label))
+            .unwrap_or_else(|| panic!("the {label:?} header was drawn"))
+            .rect
+    }
+
+    #[test]
+    fn clicking_anywhere_in_a_column_header_sorts_by_that_column() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 3);
+        assert_eq!(app.browser.sort().key, SortKey::Name);
+
+        // Far from each label: its cell's right end (for the right-aligned Size, its left end).
+        let date = header_rect(&ctx, "Date modified");
+        click_at(&mut app, &ctx, pos2(date.right() - 4.0, date.center().y));
+        frames(&mut app, &ctx, 2);
+        assert_eq!(
+            app.browser.sort().key,
+            SortKey::Modified,
+            "the empty part of the cell"
+        );
+
+        let kind = header_rect(&ctx, "Type");
+        click_at(&mut app, &ctx, pos2(kind.right() - 4.0, kind.center().y));
+        frames(&mut app, &ctx, 2);
+        assert_eq!(app.browser.sort().key, SortKey::Type);
+
+        let size = header_rect(&ctx, "Size");
+        click_at(&mut app, &ctx, pos2(size.left() + 4.0, size.center().y));
+        frames(&mut app, &ctx, 2);
+        assert_eq!(
+            app.browser.sort().key,
+            SortKey::Size,
+            "the Size label is at the far right"
+        );
+
+        // Clicking the same column again flips its direction.
+        let before = app.browser.sort().ascending;
+        click_at(&mut app, &ctx, pos2(size.left() + 4.0, size.center().y));
+        frames(&mut app, &ctx, 2);
+        assert_eq!(app.browser.sort().ascending, !before);
+    }
+
+    #[test]
+    fn a_header_still_sorts_when_its_label_is_clicked() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 3);
+        let label = text_pos(&mut app, &ctx, "Date modified");
+        click_at(&mut app, &ctx, label + vec2(6.0, 6.0));
+        frames(&mut app, &ctx, 2);
+        assert_eq!(app.browser.sort().key, SortKey::Modified);
+    }
+
+    #[test]
+    fn the_whole_header_cell_lights_up_on_hover() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 3);
+        let cell = header_rect(&ctx, "Type");
+        // Hover the empty right end of the cell, well away from the label.
+        pointer_at(&mut app, &ctx, pos2(cell.right() - 4.0, cell.center().y));
+        let shapes = painted_frames(&mut app, &ctx, vec2(1100.0, 700.0));
+        let hover_fill = ctx.global_style().visuals.widgets.hovered.weak_bg_fill;
+        assert!(
+            shapes
+                .iter()
+                .any(|s| s.rect == cell && s.fill == hover_fill),
+            "the highlight should cover the whole cell {cell:?}"
+        );
+        // And nothing is highlighted when the pointer is elsewhere.
+        pointer_at(&mut app, &ctx, pos2(5.0, 5.0));
+        let shapes = painted_frames(&mut app, &ctx, vec2(1100.0, 700.0));
+        assert!(
+            !shapes
+                .iter()
+                .any(|s| s.rect == cell && s.fill == hover_fill)
+        );
+    }
+
+    #[test]
+    fn dragging_a_column_border_still_resizes_the_column() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 3);
+        let name = header_rect(&ctx, "Name");
+        let date = header_rect(&ctx, "Date modified");
+        // The resize handle sits on the next cell's left edge, 3pt to either side. Only its
+        // left half is reachable (from the cell's own left edge the cell takes the drag, as it
+        // always has), so press just inside the gap. Each header rect reaches half the gap
+        // beyond its cell, so this point is inside a header cell's clickable area as well:
+        // the handle has to win over it.
+        let gap = ctx.global_style().spacing.item_spacing.x;
+        let border = pos2(date.left() + gap / 2.0 - 2.0, name.center().y);
+        assert!(
+            date.contains(border),
+            "the press lands inside a header cell's clickable area"
+        );
+
+        let before = name.width();
+        pointer_at(&mut app, &ctx, border);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![button(border, true)],
+                ..RawInput::default()
+            },
+        );
+        for dx in [10.0, 25.0, 40.0] {
+            let to = border + vec2(dx, 0.0);
+            frame_with(
+                &mut app,
+                &ctx,
+                RawInput {
+                    events: vec![Event::PointerMoved(to)],
+                    ..RawInput::default()
+                },
+            );
+        }
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![button(border + vec2(40.0, 0.0), false)],
+                ..RawInput::default()
+            },
+        );
+        frames(&mut app, &ctx, 3);
+        let grown = header_rect(&ctx, "Name").width() - before;
+        // The column's new right edge follows the pointer, measured from where it was.
+        let expected = border.x + 40.0 - name.right();
+        assert!(
+            (grown - expected).abs() < 1.5,
+            "dragging the border should widen Name by {expected}pt, got {grown}"
+        );
+        assert_eq!(
+            app.browser.sort().key,
+            SortKey::Name,
+            "and a drag on the border is not a click on a header"
+        );
+    }
+
+    // ----- "Folders first" in the Sort menu -----------------------------------------
+
+    fn listing(app: &ExploreApp) -> Vec<String> {
+        (0..app.browser.len())
+            .map(|i| app.browser.entry(i).unwrap().name.clone())
+            .collect()
+    }
+
+    /// Click the text `label` (found where it is painted) and let the frames settle.
+    fn click_text(app: &mut ExploreApp, ctx: &egui::Context, label: &str) {
+        let at = text_pos(app, ctx, label);
+        click_at(app, ctx, at + vec2(6.0, 6.0));
+        frames(app, ctx, 2);
+    }
+
+    #[test]
+    fn the_sort_menu_can_mix_folders_in_with_the_files_and_put_them_back() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 3);
+        assert_eq!(
+            listing(&app),
+            ["d", "a.txt", "b.txt"],
+            "folders are first to begin with"
+        );
+        assert!(app.browser.sort().folders_first);
+
+        click_text(&mut app, &ctx, "Sort");
+        click_text(&mut app, &ctx, "Folders first");
+        assert!(!app.browser.sort().folders_first);
+        assert_eq!(
+            listing(&app),
+            ["a.txt", "b.txt", "d"],
+            "d is now sorted in by name"
+        );
+
+        click_text(&mut app, &ctx, "Sort");
+        click_text(&mut app, &ctx, "Folders first");
+        assert!(app.browser.sort().folders_first);
+        assert_eq!(listing(&app), ["d", "a.txt", "b.txt"]);
+    }
+
+    /// How many line paths (a checkbox's tick is one) were painted in the next frame.
+    fn painted_paths(app: &mut ExploreApp, ctx: &egui::Context) -> usize {
+        fn count(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().map(count).sum(),
+                egui::Shape::Path(_) => 1,
+                _ => 0,
+            }
+        }
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
+            ..RawInput::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+        out.shapes.iter().map(|c| count(&c.shape)).sum()
+    }
+
+    #[test]
+    fn the_folders_first_checkbox_is_ticked_only_while_the_option_is_on() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 3);
+        let closed = painted_paths(&mut app, &ctx);
+
+        click_text(&mut app, &ctx, "Sort");
+        assert!(app.browser.sort().folders_first);
+        let ticked = painted_paths(&mut app, &ctx);
+        assert!(
+            ticked > closed,
+            "an open menu with the option on draws its tick"
+        );
+
+        click_text(&mut app, &ctx, "Folders first"); // turn it off (this closes the menu)
+        click_text(&mut app, &ctx, "Sort");
+        assert!(!app.browser.sort().folders_first);
+        assert_eq!(
+            painted_paths(&mut app, &ctx),
+            ticked - 1,
+            "with the option off the same menu has one tick fewer"
+        );
+    }
+
+    #[test]
+    fn clicking_a_column_header_keeps_folders_mixed_in() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 3);
+        click_text(&mut app, &ctx, "Sort");
+        click_text(&mut app, &ctx, "Folders first");
+        assert!(!app.browser.sort().folders_first);
+
+        let date = header_rect(&ctx, "Date modified");
+        click_at(&mut app, &ctx, pos2(date.right() - 4.0, date.center().y));
+        frames(&mut app, &ctx, 2);
+        assert_eq!(app.browser.sort().key, SortKey::Modified);
+        assert!(
+            !app.browser.sort().folders_first,
+            "sorting by another column must not switch the choice back"
+        );
+    }
+
+    #[test]
+    fn the_folders_first_choice_is_part_of_the_saved_settings() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 3);
+        assert!(app.current_settings(&ctx).sort.folders_first);
+        click_text(&mut app, &ctx, "Sort");
+        click_text(&mut app, &ctx, "Folders first");
+        assert!(!app.current_settings(&ctx).sort.folders_first);
     }
 
     #[test]

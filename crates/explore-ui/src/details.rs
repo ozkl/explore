@@ -5,7 +5,8 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
 use eframe::egui::{
-    self, Align, Button, Id, Key, Label, Layout, RichText, Sense, Shape, TextEdit, pos2, vec2,
+    self, Align, Id, Key, Label, Layout, RichText, Sense, Shape, TextEdit, WidgetInfo, WidgetType,
+    pos2, vec2,
 };
 use egui_extras::{Column, TableBuilder};
 use explore_core::entry::FileEntry;
@@ -136,19 +137,38 @@ pub fn show(
                 ("Size", SortKey::Size, true),
             ] {
                 header.col(|ui| {
+                    // The whole cell is the button, not just its text. Half the gap between
+                    // cells is included so no strip between two headers is dead; the resize
+                    // handle on the border is created later, so it still wins there.
+                    let cell = ui
+                        .max_rect()
+                        .expand2(vec2(ui.spacing().item_spacing.x / 2.0, 0.0));
+                    let response = ui.interact(cell, header_id(label), Sense::click());
+                    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+                    if response.clicked() {
+                        new_sort = Some(sort.toggled(key));
+                    }
+                    let widgets = &ui.visuals().widgets;
+                    let fill = if response.is_pointer_button_down_on() {
+                        Some(widgets.active.weak_bg_fill)
+                    } else if response.hovered() {
+                        Some(widgets.hovered.weak_bg_fill)
+                    } else {
+                        None
+                    };
+                    if let Some(fill) = fill {
+                        ui.painter().rect_filled(cell, 2.0, fill);
+                    }
+
                     let layout = if right {
                         Layout::right_to_left(Align::Center)
                     } else {
                         Layout::left_to_right(Align::Center)
                     };
                     ui.with_layout(layout, |ui| {
-                        let text = RichText::new(label).strong();
-                        if ui
-                            .add(Button::new(text).frame_when_inactive(false))
-                            .clicked()
-                        {
-                            new_sort = Some(sort.toggled(key));
-                        }
+                        ui.add_space(ui.spacing().button_padding.x);
+                        // Not selectable, so it doesn't take the click meant for the cell.
+                        ui.add(Label::new(RichText::new(label).strong()).selectable(false));
                         if sort.key == key {
                             sort_arrow(ui, sort.ascending);
                         }
@@ -374,6 +394,11 @@ pub fn modified_text(t: Option<SystemTime>) -> String {
             .to_string()
     })
     .unwrap_or_default()
+}
+
+/// The id of a column header's clickable cell (fixed, so tests can find it).
+pub(crate) fn header_id(label: &str) -> Id {
+    Id::new(("details-header", label))
 }
 
 fn sort_arrow(ui: &mut egui::Ui, ascending: bool) {

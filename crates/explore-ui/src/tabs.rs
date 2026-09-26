@@ -8,6 +8,7 @@ use eframe::egui::{self, Align2, FontId, Rect, Sense, Stroke, pos2, vec2};
 use crate::browser::Browser;
 use crate::details::RenameEdit;
 use crate::search_box::SearchBox;
+use crate::shortcut_label::sc;
 
 /// Everything one tab remembers.
 pub struct Tab {
@@ -95,7 +96,10 @@ pub fn bar(ui: &mut egui::Ui, titles: &[(String, bool)]) -> Option<TabAction> {
             .line_segment([c + vec2(-5.0, 0.0), c + vec2(5.0, 0.0)], stroke);
         ui.painter()
             .line_segment([c + vec2(0.0, -5.0), c + vec2(0.0, 5.0)], stroke);
-        if response.on_hover_text("New tab (⌘T)").clicked() {
+        if response
+            .on_hover_text(format!("New tab ({})", sc("⌘T", "Ctrl+T")))
+            .clicked()
+        {
             action = Some(TabAction::New);
         }
     });
