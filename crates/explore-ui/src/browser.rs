@@ -13,7 +13,7 @@ use std::time::Instant;
 use explore_core::entry::FileEntry;
 use explore_core::listing::{SortSpec, sort_entries};
 use explore_core::nav::History;
-use explore_core::search::{SearchOptions, search_tree};
+use explore_core::search::{SearchOptions, search_tree, search_tree_contents};
 use explore_core::selection::Selection;
 use explore_core::typeahead::TypeAhead;
 use explore_platform::{Platform, WatchHandle};
@@ -32,9 +32,18 @@ enum Commit {
     Reload,
 }
 
+/// Search by file name, or by what's inside text files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMode {
+    #[default]
+    Name,
+    Contents,
+}
+
 /// A running or finished search below the current folder.
 struct SearchState {
     query: String,
+    mode: SearchMode,
     results: Vec<FileEntry>,
     running: bool,
     cancel: Arc<AtomicBool>,
@@ -331,9 +340,9 @@ impl Browser {
 
     // ----- search -------------------------------------------------------------------
 
-    /// Search the current folder and everything below it for names matching `query`. An
-    /// empty query ends the search.
-    pub fn set_search(&mut self, query: &str) {
+    /// Search the current folder and everything below it, by name or by content depending on
+    /// `mode`. An empty query ends the search.
+    pub fn set_search(&mut self, query: &str, mode: SearchMode) {
         self.cancel_search();
         let query = query.trim().to_owned();
         if query.is_empty() {
@@ -356,22 +365,25 @@ impl Browser {
                 include_hidden,
                 limit: SEARCH_LIMIT,
             };
-            search_tree(
-                &root,
-                &q,
-                &opts,
-                &|dir| platform.read_dir(dir),
-                &worker_cancel,
-                &mut |batch| {
-                    let _ = tx.send(SearchMsg::Batch(batch));
-                    repaint();
-                },
-            );
+            let list = |dir: &Path| platform.read_dir(dir);
+            let mut emit = |batch| {
+                let _ = tx.send(SearchMsg::Batch(batch));
+                repaint();
+            };
+            match mode {
+                SearchMode::Name => {
+                    search_tree(&root, &q, &opts, &list, &worker_cancel, &mut emit);
+                }
+                SearchMode::Contents => {
+                    search_tree_contents(&root, &q, &opts, &list, &worker_cancel, &mut emit);
+                }
+            }
             let _ = tx.send(SearchMsg::Done);
             repaint();
         });
         self.search = Some(SearchState {
             query,
+            mode,
             results: Vec::new(),
             running: true,
             cancel,
@@ -411,6 +423,12 @@ impl Browser {
     /// True while matches are still being looked for.
     pub fn search_running(&self) -> bool {
         self.search.as_ref().is_some_and(|s| s.running)
+    }
+
+    /// Whether the active search is matching by name or by content.
+    #[cfg(test)]
+    pub fn search_mode(&self) -> Option<SearchMode> {
+        self.search.as_ref().map(|s| s.mode)
     }
 
     /// Whether the user is partway through typing a name to jump to.
@@ -591,8 +609,8 @@ impl Browser {
             return;
         }
         self.show_hidden = show;
-        if let Some(query) = self.search.as_ref().map(|s| s.query.clone()) {
-            self.set_search(&query); // hidden folders are searched (or not) as it walks
+        if let Some((query, mode)) = self.search.as_ref().map(|s| (s.query.clone(), s.mode)) {
+            self.set_search(&query, mode); // hidden folders are searched (or not) as it walks
             return;
         }
         self.rebuild_view();
@@ -1044,7 +1062,7 @@ mod tests {
         fs::write(root.join("a/deeper/needle.txt"), "").unwrap();
         fs::write(root.join("needle-top.md"), "").unwrap();
 
-        b.set_search("needle");
+        b.set_search("needle", SearchMode::Name);
         settle_search(&mut b);
         assert_eq!(names(&b), ["needle-top.md", "needle.txt"]);
         assert_eq!(b.search_query(), Some("needle"));
@@ -1061,12 +1079,30 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_query_ends_the_search() {
+    fn content_search_finds_files_by_what_is_inside_them() {
         let (_t, _p, mut b) = fixture();
-        b.set_search("b.txt");
+        let root = b.dir().to_path_buf();
+        fs::create_dir_all(root.join("a/deeper")).unwrap();
+        fs::write(root.join("a/deeper/needle.log"), "a needle in a haystack").unwrap();
+
+        b.set_search("needle", SearchMode::Contents);
+        settle_search(&mut b);
+        assert_eq!(names(&b), ["needle.log"], "found by content, not by name");
+        assert_eq!(b.search_mode(), Some(SearchMode::Contents));
+
+        // b.txt's own name doesn't match, but content search looks inside it too.
+        b.set_search("abc", SearchMode::Contents);
         settle_search(&mut b);
         assert_eq!(names(&b), ["b.txt"]);
-        b.set_search("   ");
+    }
+
+    #[test]
+    fn an_empty_query_ends_the_search() {
+        let (_t, _p, mut b) = fixture();
+        b.set_search("b.txt", SearchMode::Name);
+        settle_search(&mut b);
+        assert_eq!(names(&b), ["b.txt"]);
+        b.set_search("   ", SearchMode::Name);
         assert!(b.search_query().is_none());
         assert_eq!(b.len(), 3);
     }
@@ -1074,8 +1110,8 @@ mod tests {
     #[test]
     fn a_new_search_does_not_mix_in_the_old_results() {
         let (_t, _p, mut b) = fixture();
-        b.set_search("b");
-        b.set_search("big"); // immediately supersedes the first
+        b.set_search("b", SearchMode::Name);
+        b.set_search("big", SearchMode::Name); // immediately supersedes the first
         settle_search(&mut b);
         assert_eq!(names(&b), ["big.bin"]);
     }
@@ -1087,7 +1123,7 @@ mod tests {
         fs::create_dir(root.join(".vault")).unwrap();
         fs::write(root.join(".vault/secret.txt"), "").unwrap();
 
-        b.set_search("secret");
+        b.set_search("secret", SearchMode::Name);
         settle_search(&mut b);
         assert!(names(&b).is_empty());
 
@@ -1100,7 +1136,7 @@ mod tests {
     fn navigating_leaves_the_search() {
         let (_t, _p, mut b) = fixture();
         let root = b.dir().to_path_buf();
-        b.set_search("txt");
+        b.set_search("txt", SearchMode::Name);
         settle_search(&mut b);
         b.navigate(root.join("a"));
         settle(&mut b);
@@ -1112,7 +1148,7 @@ mod tests {
         let (_t, _p, mut b) = fixture();
         let root = b.dir().to_path_buf();
         fs::write(root.join("a/hit.txt"), "").unwrap();
-        b.set_search("hit");
+        b.set_search("hit", SearchMode::Name);
         settle_search(&mut b);
         b.click(0, false, false);
         assert_eq!(b.selected_paths(), [root.join("a/hit.txt")]);
@@ -1127,7 +1163,7 @@ mod tests {
     #[test]
     fn results_follow_the_sort_order() {
         let (_t, _p, mut b) = fixture();
-        b.set_search("b");
+        b.set_search("b", SearchMode::Name);
         settle_search(&mut b);
         b.set_sort(SortSpec {
             key: SortKey::Size,
@@ -1223,7 +1259,7 @@ mod tests {
     fn search_results_do_not_overwrite_the_folders_position() {
         let (_t, _p, mut b) = fixture();
         b.report_scroll(0.5, 400.0);
-        b.set_search("b");
+        b.set_search("b", SearchMode::Name);
         settle_search(&mut b);
         b.report_scroll(0.0, 400.0); // the results list, scrolled to its top
         assert!((b.scroll_fraction() - 0.5).abs() < 1e-6);
@@ -1335,7 +1371,7 @@ mod tests {
     fn going_to_a_file_ends_a_search_so_the_file_is_visible() {
         let (_t, _p, mut b) = fixture();
         let root = b.dir().to_path_buf();
-        b.set_search("big");
+        b.set_search("big", SearchMode::Name);
         settle_search(&mut b);
         b.go_to(root.join("b.txt")); // not among the results, in the same folder
         settle(&mut b);

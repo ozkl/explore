@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::entry::FileEntry;
+use crate::preview::text_preview;
 
 /// Case-insensitive. Plain text matches anywhere in the name; a query with `*` or `?`
 /// must match the whole name (`*.rs`, `report-??.pdf`).
@@ -80,6 +81,68 @@ pub fn search_tree(
                 queue.push_back(entry.path.clone());
             }
             if matches(query, &entry.name) && found + batch.len() < opts.limit {
+                batch.push(entry);
+            }
+        }
+        found += batch.len();
+        if !batch.is_empty() {
+            emit(batch);
+        }
+    }
+    found
+}
+
+/// How much of a file a content search reads before giving up on it: bounds the cost of one
+/// huge log file, while comfortably covering real source/text files. The same trade-off the
+/// preview pane already makes (`preview::text_preview`) — a search inside the truncated part
+/// still finds a match; one further in is missed, not a crash or a hang.
+const CONTENT_SEARCH_MAX_BYTES: usize = 1024 * 1024;
+
+/// Breadth-first search below `root` for files whose *contents* contain `query`
+/// (case-insensitive plain text — no `*`/`?` wildcards; most things people search file
+/// contents for are prose or code, not glob-shaped names). Binary files, packages and
+/// symlinks are skipped; the rest is exactly [`search_tree`]'s shape: same folder walk, same
+/// batching, same cancellation, same limit.
+pub fn search_tree_contents(
+    root: &Path,
+    query: &str,
+    opts: &SearchOptions,
+    list: &dyn Fn(&Path) -> io::Result<Vec<FileEntry>>,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(Vec<FileEntry>),
+) -> usize {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return 0;
+    }
+    let mut found = 0;
+    let mut queue = VecDeque::from([root.to_path_buf()]);
+    while let Some(dir) = queue.pop_front() {
+        if cancel.load(Ordering::Relaxed) || found >= opts.limit {
+            break;
+        }
+        let Ok(entries) = list(&dir) else { continue };
+        let mut batch = Vec::new();
+        for entry in entries {
+            if cancel.load(Ordering::Relaxed) || found + batch.len() >= opts.limit {
+                break;
+            }
+            if entry.hidden && !opts.include_hidden {
+                continue;
+            }
+            if entry.is_folder() {
+                if !entry.is_symlink {
+                    queue.push_back(entry.path.clone());
+                }
+                continue;
+            }
+            if entry.is_symlink || entry.is_package {
+                continue; // not a plain file's own bytes
+            }
+            let Ok(Some(preview)) = text_preview(&entry.path, CONTENT_SEARCH_MAX_BYTES) else {
+                continue; // unreadable, binary, or not valid UTF-8
+            };
+            if preview.text.to_lowercase().contains(&q) {
                 batch.push(entry);
             }
         }
@@ -220,5 +283,109 @@ mod tests {
         let t = fixture();
         std::os::unix::fs::symlink(t.path(), t.path().join("a/loop")).unwrap();
         assert!(run(t.path(), "notes", false, 1000).len() < 100);
+    }
+
+    fn content_fixture() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        for d in ["a", "a/deep", ".hid"] {
+            fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        fs::write(t.path().join("a/one.txt"), "the quick brown fox").unwrap();
+        fs::write(t.path().join("a/deep/two.txt"), "jumps over").unwrap();
+        fs::write(t.path().join("three.txt"), "nothing here").unwrap();
+        fs::write(t.path().join(".hid/hidden.txt"), "the lazy dog").unwrap();
+        fs::write(t.path().join("a/binary.dat"), [0x00, b'f', b'o', b'x']).unwrap();
+        t
+    }
+
+    fn run_contents(t: &Path, query: &str, hidden: bool, limit: usize) -> Vec<String> {
+        let mut names = Vec::new();
+        let opts = SearchOptions {
+            include_hidden: hidden,
+            limit,
+        };
+        search_tree_contents(
+            t,
+            query,
+            &opts,
+            &list,
+            &AtomicBool::new(false),
+            &mut |batch| {
+                names.extend(
+                    batch
+                        .into_iter()
+                        .map(|e| e.path.strip_prefix(t).unwrap().display().to_string()),
+                );
+            },
+        );
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn finds_files_by_content_at_any_depth_case_insensitively() {
+        let t = content_fixture();
+        assert_eq!(
+            run_contents(t.path(), "FOX", false, 100),
+            ["a/one.txt"],
+            "the binary file happens to contain the same bytes, but isn't text"
+        );
+        assert_eq!(
+            run_contents(t.path(), "jumps", false, 100),
+            ["a/deep/two.txt"]
+        );
+        assert!(run_contents(t.path(), "nowhere", false, 100).is_empty());
+    }
+
+    #[test]
+    fn binary_files_are_never_matched() {
+        let t = content_fixture();
+        assert!(!run_contents(t.path(), "fox", false, 100).contains(&"a/binary.dat".into()));
+    }
+
+    #[test]
+    fn an_empty_query_matches_nothing_unlike_name_search() {
+        // Every file "contains" the empty string; that would mean reading the whole tree for
+        // no reason the moment the field is cleared.
+        let t = content_fixture();
+        assert!(run_contents(t.path(), "", false, 100).is_empty());
+        assert!(run_contents(t.path(), "   ", false, 100).is_empty());
+    }
+
+    #[test]
+    fn hidden_folders_are_only_content_searched_on_request() {
+        let t = content_fixture();
+        assert!(!run_contents(t.path(), "lazy", false, 100).contains(&".hid/hidden.txt".into()));
+        assert!(run_contents(t.path(), "lazy", true, 100).contains(&".hid/hidden.txt".into()));
+    }
+
+    #[test]
+    fn content_search_respects_the_limit_and_can_be_cancelled() {
+        let t = content_fixture();
+        assert_eq!(run_contents(t.path(), "t", true, 1).len(), 1);
+
+        let cancel = AtomicBool::new(true);
+        let opts = SearchOptions {
+            include_hidden: true,
+            limit: 100,
+        };
+        let mut hits = 0;
+        search_tree_contents(t.path(), "t", &opts, &list, &cancel, &mut |b| {
+            hits += b.len()
+        });
+        assert_eq!(hits, 0);
+    }
+
+    #[test]
+    fn a_match_past_the_byte_cap_is_missed_not_a_crash() {
+        let t = tempfile::tempdir().unwrap();
+        let mut content = "x".repeat(CONTENT_SEARCH_MAX_BYTES);
+        content.push_str("needle");
+        fs::write(t.path().join("big.txt"), &content).unwrap();
+        assert!(
+            run_contents(t.path(), "needle", false, 100).is_empty(),
+            "past the cap: a bounded read, not a hang on a huge file"
+        );
+        assert_eq!(run_contents(t.path(), "xxxxx", false, 100), ["big.txt"]);
     }
 }

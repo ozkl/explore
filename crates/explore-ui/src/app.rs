@@ -348,8 +348,8 @@ impl ExploreApp {
         }
         self.subdirs.poll();
 
-        if let Some(query) = self.search.due(ctx, Instant::now()) {
-            self.browser.set_search(&query);
+        if let Some((query, mode)) = self.search.due(ctx, Instant::now()) {
+            self.browser.set_search(&query, mode);
         }
         if self.browser.search_query().is_none() && !self.search.applied.is_empty() {
             self.search.reset(); // the browser left the search (navigation): empty the box
@@ -1494,6 +1494,8 @@ mod tests {
     use eframe::egui::{Event, Key, Modifiers, RawInput};
     use explore_core::settings::TerminalConfig;
 
+    use crate::browser::SearchMode;
+
     use super::*;
     use crate::testing::FakePlatform;
     use explore_core::context_menu::ContextMenu;
@@ -2370,7 +2372,7 @@ mod tests {
         std::fs::write(dir.path().join("d/needle.txt"), "").unwrap();
         app.search.text = "needle".into();
         app.search.applied = "needle".into();
-        app.browser.set_search("needle");
+        app.browser.set_search("needle", SearchMode::Name);
         let start = Instant::now();
         while app.browser.search_running() {
             frame(&mut app, &ctx);
@@ -2393,11 +2395,54 @@ mod tests {
     }
 
     #[test]
+    fn toggling_search_mode_switches_between_name_and_content_results() {
+        let (mut app, ctx, dir) = app_on_files();
+        std::fs::write(dir.path().join("d").join("secret.log"), "needle").unwrap();
+
+        fn wait_for_search(app: &mut ExploreApp, ctx: &egui::Context) {
+            let start = Instant::now();
+            while app.browser.search_running() {
+                frame(app, ctx);
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            frame(app, ctx);
+        }
+
+        app.search.text = "needle".into();
+        app.search.applied = "needle".into();
+        app.browser.set_search("needle", SearchMode::Name);
+        wait_for_search(&mut app, &ctx);
+        assert!(names(&app).is_empty(), "no file is named needle");
+
+        // The same query, now matched against file contents instead.
+        app.search.mode = SearchMode::Contents;
+        app.browser.set_search("needle", SearchMode::Contents);
+        wait_for_search(&mut app, &ctx);
+        assert_eq!(names(&app), ["secret.log"]);
+    }
+
+    #[test]
+    fn clicking_the_mode_button_toggles_between_name_and_content_search() {
+        let (mut app, ctx, _dir) = app_on_files();
+        frames(&mut app, &ctx, 3);
+        assert_eq!(app.search.mode, SearchMode::Name);
+
+        let search = search_frame_rect(&ctx);
+        let mode_button = pos2(search.right() - 20.0, search.center().y);
+        click_at(&mut app, &ctx, mode_button);
+        assert_eq!(app.search.mode, SearchMode::Contents);
+
+        click_at(&mut app, &ctx, mode_button);
+        assert_eq!(app.search.mode, SearchMode::Name);
+    }
+
+    #[test]
     fn escape_clears_a_search_before_it_clears_the_selection() {
         let (mut app, ctx, _dir) = app_on_files();
         app.search.text = "a".into();
         app.search.applied = "a".into();
-        app.browser.set_search("a");
+        app.browser.set_search("a", SearchMode::Name);
         frame(&mut app, &ctx);
         app.browser.click(0, false, false);
         frame_with(

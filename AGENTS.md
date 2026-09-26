@@ -62,7 +62,10 @@ Cargo workspace. **Dependency rule (enforced by `scripts/check-deps.sh`): `explo
 multi-select, by path) · `typeahead` · `naming` (rename validation) · `ops` (**transfer engine**:
 copy/move with progress, conflict callbacks, cancel; never overwrites by default; rename,
 new folder, permanent delete, `tree_stats`) · `undo` (`UndoEntry`, `undo()`) · `search` (matching
-+ cancellable BFS walk) · `preview` (text peek) · `dnd` (`resolve_effect`, `check_drop`) ·
++ cancellable BFS walk, by name (`search_tree`, glob-capable) or by file content
+(`search_tree_contents`, plain substring, reusing `preview::text_preview` for the
+binary/size-capped read — no separate content-sniffing logic to keep in sync)) ·
+`preview` (text peek) · `dnd` (`resolve_effect`, `check_drop`) ·
 `settings` (serde JSON, tolerant of unknown/missing keys) · `context_menu` (the user's
 "Extra" entries: lenient parser, lookup by extension/folder, `ContextMenuFile` re-reads the
 file when it changes).
@@ -83,8 +86,10 @@ process via the login shell, reports back through a callback), Quick Look, prope
   lines from line ~1320** holding the shared test helpers.
 - `browser.rs`: per-folder state: listing (loaded on a worker thread; a generation counter
   drops stale results), sort, hidden filter, multi-selection, history, watcher-driven reload,
-  search (results replace the listing while active), scroll memory (fractions per folder,
-  restored on Back/Forward/Up). **No egui in it.**
+  search (results replace the listing while active; `SearchMode::Name`/`Contents` picks
+  `search_tree`/`search_tree_contents`, run on its own thread either way — content search reads
+  real file bytes per candidate, so it's the heavier of the two, but still never touches the UI
+  thread), scroll memory (fractions per folder, restored on Back/Forward/Up). **No egui in it.**
 - `actions.rs`: copy/cut/paste, trash, delete, new folder, rename, undo, notices. **No egui.**
   A cut is a move only if the clipboard change count is unchanged since we wrote it.
 - `commands.rs`: runs the user's "Extra" commands via `Platform::run_command`; failures come
@@ -110,7 +115,11 @@ process via the login shell, reports back through a callback), Quick Look, prope
   (breadcrumbs, editable path), `menu.rs` (context menus; a package row like `.app` also gets "Show Package Contents", which just
   navigates into it), `text_menu.rs` (Cut/Copy/Paste for
   text fields), `properties.rs`, `preview.rs`, `dialogs.rs`, `tabs.rs`, `search_box.rs` (framed like the address bar via `bar.rs`, which holds their shared height
-  and frame; it takes all the width the toolbar leaves it, out to the right edge),
+  and frame; it takes all the width the toolbar leaves it, out to the right edge; a small
+  "File"/"Content" toggle button, always reserved space at the right end regardless of which mode
+  is active, switches `SearchMode` and re-runs the current query immediately — `applied_mode`
+  exists purely so toggling alone, with the text unchanged, still counts as "changed" for the
+  debounce logic to fire on),
   `keys.rs` (all shortcuts), `icons.rs` (icon + thumbnail texture caches — on macOS loads a
   few per frame on the UI thread, on Windows/Linux hands the work to `background_load.rs`'s
   worker thread instead; see `Platform::icons_may_load_in_background`), `fonts.rs`,
