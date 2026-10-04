@@ -26,7 +26,7 @@ MIT licensed (`LICENSE`).
 ```bash
 cargo run -p explore-app --release [-- /some/folder]   # binary is named `explore`
 scripts/bundle.sh [--debug]     # builds target/bundle/Explore.app (icon + Info.plist + ad-hoc signature)
-cargo test --workspace          # ~351 tests: core 95, platform 3, platform-macos 21, ui 228, app 4
+cargo test --workspace          # ~397 tests: core 111, platform 8, platform-macos 23, ui 251, app 4
 ```
 
 **The quality gate before calling anything done** (all four):
@@ -49,7 +49,7 @@ Cargo workspace. **Dependency rule (enforced by `scripts/check-deps.sh`): `explo
 | Crate | Role |
 |---|---|
 | `explore-core` | Pure logic, std only, fully unit-tested. No egui, no OS calls. |
-| `explore-platform` | The OS boundary: `trait Platform` + shared types (incl. `WindowArgs`, the command line of a new window). |
+| `explore-platform` | The OS boundary: `trait Platform` + shared types (incl. `WindowArgs`, the command line of a new window, and `builtin_icons`, Explore's own drawn folder/file icons for a platform with no system icon call). |
 | `explore-platform-macos` | The macOS `Platform` implementation (objc2, `notify`/FSEvents). Empty on other targets. |
 | `explore-platform-windows` | The Windows `Platform` implementation (`windows`-rs, `notify`/`ReadDirectoryChangesW`). Empty on other targets. |
 | `explore-platform-linux` | The Linux `Platform` implementation (`notify`/inotify, freedesktop conventions). Empty on other targets. |
@@ -461,7 +461,11 @@ you need to re-check it without a Windows/Linux machine either:
   "Windows/Linux notes" below for what's real vs. best-effort vs. still unverified. Still missing:
   a CI matrix; native drag-out on Linux (XDND/`wl_data_device` have no `DoDragDrop`-style OS
   convenience API to lean on — a standalone project); real system
-  icons/thumbnails on Linux (XDG icon-theme + rendering, also standalone) and no system UI font
+  icons on Linux (XDG icon-theme + rendering, also standalone — the owner chose bundled icons
+  instead for now: `explore_platform::builtin_icons` draws a gold folder and a sheet of paper
+  with a coloured band per broad file kind, at any size, with no assets or dependencies; it
+  lives in `explore-platform` rather than the Linux crate so its tests run on every OS),
+  no thumbnails on Linux (the icon view shows the icon instead) and no system UI font
   discovery there either; Quick Look has no equivalent on either OS (the menu entry and shortcut
   are hidden there via `Platform::supports_quick_look()` rather than shown and failing).
 - No in-app settings screen and no key remapping (the keymap is in `keys.rs`).

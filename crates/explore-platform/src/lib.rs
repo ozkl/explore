@@ -2,6 +2,8 @@
 //! [`Platform`]; the UI and core crates never call OS APIs directly. Each OS gets
 //! its own implementing crate (`explore-platform-macos`, later `-windows`, `-linux`).
 
+pub mod builtin_icons;
+
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
