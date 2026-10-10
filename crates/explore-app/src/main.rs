@@ -37,6 +37,7 @@ fn window_icon() -> Option<eframe::egui::IconData> {
 fn viewport(settings: &Settings, position: Option<[f32; 2]>) -> eframe::egui::ViewportBuilder {
     let [width, height] = settings.window_size.unwrap_or([1100.0, 700.0]);
     let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_app_id("explore")
         .with_title("Explore")
         .with_inner_size([width.max(600.0), height.max(400.0)])
         .with_min_inner_size([600.0, 400.0]);

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Explore
+Comment=Explorer-style file manager
+Exec=explore
+Icon=explore
+Terminal=false
+Categories=System;FileTools;FileManager;
+StartupWMClass=explore

@@ -23,3 +23,6 @@ explore-platform-windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 explore-platform-linux.workspace = true
+
+[build-dependencies]
+winresource = { version = "0.1.31", default-features = false }
