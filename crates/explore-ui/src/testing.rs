@@ -51,6 +51,8 @@ pub struct FakePlatform {
     pub icon_image: Mutex<Option<IconImage>>,
     pub opened: Mutex<Vec<PathBuf>>,
     pub watchers: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    /// What `config_dir` returns, for tests that read or write config files.
+    pub config: Mutex<Option<PathBuf>>,
 }
 
 impl FakePlatform {
@@ -132,7 +134,8 @@ impl Platform for FakePlatform {
     }
 
     fn config_dir(&self) -> PathBuf {
-        std::env::temp_dir().join("explore-fake-config")
+        (self.config.lock().unwrap().clone())
+            .unwrap_or_else(|| std::env::temp_dir().join("explore-fake-config"))
     }
 
     fn system_fonts(&self) -> Vec<explore_platform::FontFile> {

@@ -44,6 +44,8 @@ pub struct Keys {
     pub quick_look: bool,
     pub toggle_preview: bool,
     pub properties: bool,
+    /// Open (or close) the Settings window.
+    pub settings: bool,
     pub set_view: Option<ViewMode>,
 }
 
@@ -79,6 +81,7 @@ pub fn read(ctx: &egui::Context, c: &Context) -> Keys {
         }
         k.close_tab = i.consume_key(cmd, Key::W);
         k.find = i.consume_key(cmd, Key::F);
+        k.settings = i.consume_key(cmd, Key::Comma);
         // Most specific combinations first: egui lets extra modifiers through, so ⌘1 would
         // also match ⌘⌥1 and Ctrl+Tab would also match Ctrl+Shift+Tab.
         k.set_view = if i.consume_key(cmd | alt, Key::Num1) {
@@ -284,6 +287,7 @@ mod tests {
         );
         assert!(details(Key::P, Modifiers::ALT).toggle_preview);
         assert!(details(Key::F, CMD).find);
+        assert!(details(Key::Comma, CMD).settings);
         // ⌘⌥1 is a view shortcut, not "go to tab 1".
         assert_eq!(details(Key::Num1, CMD | Modifiers::ALT).goto_tab, None);
     }

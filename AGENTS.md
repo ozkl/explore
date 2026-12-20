@@ -26,7 +26,7 @@ MIT licensed (`LICENSE`).
 ```bash
 cargo run -p explore-app --release [-- /some/folder]   # binary is named `explore`
 scripts/bundle.sh [--debug]     # builds target/bundle/Explore.app (icon + Info.plist + ad-hoc signature)
-cargo test --workspace          # ~397 tests: core 111, platform 8, platform-macos 23, ui 251, app 4
+cargo test --workspace          # ~435 tests: core 130, platform 8, platform-macos 23, ui 270, app 4
 ```
 
 **The quality gate before calling anything done** (all four):
@@ -68,7 +68,15 @@ binary/size-capped read — no separate content-sniffing logic to keep in sync))
 `preview` (text peek) · `dnd` (`resolve_effect`, `check_drop`) ·
 `settings` (serde JSON, tolerant of unknown/missing keys) · `context_menu` (the user's
 "Extra" entries: lenient parser, lookup by extension/folder, `ContextMenuFile` re-reads the
-file when it changes).
+file when it changes) · `context_menu_edit` (the same file opened for *editing* by the Settings
+window: `Document` is a flat list of `Row`s with a `Target`, plus templates, per-entry `issues()`,
+a `preview()` for a sample item, and an atomic `save`. Its one extra duty over the parser: what it
+doesn't understand survives a save — unknown top-level keys, unknown keys inside an entry, and
+entries it can't show (`Row::Unreadable`, e.g. non-string `args`) are written back as they were;
+where a save really can't keep something (a file that isn't JSON, a `"folder"` that isn't a list
+and now has entries) the old file is first copied to `context-menu.json.bak`. This is why
+`serde_json` has `preserve_order` on in the workspace: without it a save would re-sort the user's
+keys alphabetically).
 
 ### Platform trait (`explore-platform/src/lib.rs`)
 Directory listing (`read_dir` with hidden flag + package detection), places, open, icons
@@ -82,7 +90,7 @@ process via the login shell, reports back through a callback), Quick Look, prope
 ### explore-ui (`crates/explore-ui/src`)
 - `app.rs`: `ExploreApp`. `draw()` is one frame; order matters: sync → drag update → shortcuts →
   persist → panels (tabs, toolbar, status, sidebar, preview, central) → apply outputs → menu →
-  properties windows → dialogs. **~1,300 lines of code, then a `#[cfg(test)] mod tests` of ~2,500
+  properties windows → settings window → dialogs. **~1,300 lines of code, then a `#[cfg(test)] mod tests` of ~2,500
   lines from line ~1320** holding the shared test helpers.
 - `browser.rs`: per-folder state: listing (loaded on a worker thread; a generation counter
   drops stale results), sort, hidden filter, multi-selection, history, watcher-driven reload,
@@ -114,7 +122,8 @@ process via the login shell, reports back through a callback), Quick Look, prope
   `address.rs`
   (breadcrumbs, editable path), `menu.rs` (context menus; a package row like `.app` also gets "Show Package Contents", which just
   navigates into it), `text_menu.rs` (Cut/Copy/Paste for
-  text fields), `properties.rs`, `preview.rs`, `dialogs.rs`, `tabs.rs`, `search_box.rs` (framed like the address bar via `bar.rs`, which holds their shared height
+  text fields), `settings_window.rs` (the Settings window, ⌘, or the command bar's "Settings"
+  button; see "Settings window" below), `properties.rs`, `preview.rs`, `dialogs.rs`, `tabs.rs`, `search_box.rs` (framed like the address bar via `bar.rs`, which holds their shared height
   and frame; it takes all the width the toolbar leaves it, out to the right edge; a small
   "File"/"Content" toggle button, always reserved space at the right end regardless of which mode
   is active, switches `SearchMode` and re-runs the current query immediately — `applied_mode`
@@ -144,8 +153,69 @@ is the one definition of that format, used by the launcher and by `explore-app/s
   tracking). Separate processes avoid both.
 - Not done: dragging a tab out into a window; windows don't share favorites/settings live.
 
+### Settings window (`settings_window.rs`)
+⌘, (`Keys::settings`) or the "Settings" button at the end of the command bar. One egui `Window`
+with a column of sections on the left (`Section`; adding a page = a variant, a label, and an arm
+in `SettingsWindow::show`; a dot after a section's name marks unsaved changes on it). Two so
+far: "Right-click menu" and "Terminal".
+
+**"Terminal"** (`TerminalEditor`) edits `settings.json`'s `terminal` key: "The system's
+terminal" (= no key) or "Another terminal" with a command, argument boxes, a `{path}` insert
+button, "Fill in for" presets (`settings::terminal_presets`: Alacritty, Ghostty, iTerm (Mac
+only), kitty, WezTerm. On a Mac, Alacritty/kitty/WezTerm use the full path of the program inside
+the app, since `open -a` can't open them in a folder; Ghostty and iTerm are the reverse — no
+command starts them in a folder (Ghostty's `--help` says so itself), but both apps' `Info.plist`
+declare they open folders, so their preset is `open -a <App> {path}`, which also reuses the
+running app instead of starting a second copy as `open -na … --args` would. Checked here: the
+Alacritty and kitty flags against their `--help`, and the Ghostty/iTerm folder declarations in
+their `Info.plist`; none of the five was actually launched, and WezTerm isn't installed),
+a preview of the command line for a sample folder, and warnings
+(`TerminalConfig::issues`: no command — which also disables Apply — no `{path}`, a blank
+argument). That warning is the notice `settings.json` never had for a forgotten `{path}`.
+- The page never writes a file. On Apply, `SettingsWindow::show` hands the new value back
+  (`Shown::terminal`) and `ExploreApp` puts it in its own `terminal` field, so it is used from
+  the next "Open terminal here" on, with no restart. `current_settings()` includes that field, so
+  the ordinary debounced `persist` saves it — **in the first window only**. An extra
+  (`--secondary`) window still never writes `settings.json`: there the change lasts until that
+  window closes, and the page's footer says so. Other windows already open keep the terminal
+  they started with.
+
+**"Right-click menu"** edits
+`context-menu.json` through `explore_core::context_menu_edit` — the file stays the single source
+of truth, the window is just a friendlier way to write it:
+- Entries are listed under "Files by extension / Every file / Folders / Inside a folder (empty
+  space)". An entry the file repeats under several extensions is shown as one row ("png, jpg")
+  and written back under each (only merged when that keeps every extension's order).
+- The form: a "Show for" choice, name, command, one box per argument (reorder/remove), buttons
+  that insert `{path}`/`{parent}`/`{name}`/`{baseName}` where the cursor last was in the name or
+  an argument (else as a new argument), a live preview (label, command line, working folder for a
+  made-up item under the home folder) and inline warnings (no name/command/extension, no
+  placeholder, blank argument). "Add entry" offers an empty entry or a ready-made example
+  (`context_menu_edit::templates`). Warnings never block a save: an unfinished entry is kept in
+  the file (and reported by the menu's own parser, as a hand-written one would be).
+- **Nothing is written until Save.** Save is atomic and the menu picks it up on the next
+  right-click (`ContextMenuFile::refresh`, as for a hand edit). Closing with unsaved changes asks.
+- **Extra windows may save it too.** The "`--secondary` never writes" rule exists because
+  `settings.json` is saved continuously, so two windows would overwrite each other's session;
+  `context-menu.json` is only written on an explicit Save. What guards it instead: Save compares
+  the file with what the window read, and if it changed meanwhile (another window's save, a hand
+  edit) it asks "Overwrite it / Reload it" rather than silently clobbering.
+- While the last click was inside the window it owns the keyboard (`has_keyboard`): list
+  shortcuts are off (Delete must not trash the files behind it) and ⌘W closes the window, not
+  the tab. Clicking outside gives the keyboard back.
+- Text-field ids include a per-selection `serial`: egui keeps cursor and undo history per id, so
+  reusing ids across entries would let ⌘Z in one entry bring back another entry's text.
+- Tests (in `app.rs`'s test module, "the Settings window") drive it black-box: `click_label`
+  finds a button by its painted text, `click_field`/`type_text` type into a field, and
+  `app_with_config` gives the app a temp config folder (`FakePlatform::config`).
+- Visual checks without touching the owner's files: the macOS config dir comes from `$HOME`, so
+  `HOME=<scratch dir> target/debug/explore --secondary` reads and writes only there. Synthetic
+  keystrokes are refused by macOS on this machine, so the window can't be opened from a tool.
+- Not done: macOS's own app menu has no "Settings…" item (that needs an OS call; the shortcut and
+  button are the only ways in), and no drag-to-reorder.
+
 ### Custom right-click entries (`context-menu.json`)
-Next to `settings.json`. Adds an **Extra** submenu (below *Open with*, or below *Open in new
+Next to `settings.json`. Edited by hand or from the Settings window (above). Adds an **Extra** submenu (below *Open with*, or below *Open in new
 tab* for folders) when the single selected item has entries; nothing is shown otherwise. Re-read
 on the next right-click after the file changes; a bad entry is skipped and reported as a notice.
 ```json
@@ -192,8 +262,8 @@ Keys: `show_hidden`, `sort` (`key`, `ascending`, `folders_first`; a file without
 `active_tab`, `favorites` (the sidebar's ordered list, the single source of truth; `None`
 = use the platform's). The old `pinned` / `favorite_order` keys are still **read** (migration)
 but never written. Saved ~0.6 s after a change and on exit, atomically.
-`terminal` (`None` by default, `Settings::TerminalConfig { command, args }`) is the only key
-with no in-app UI at all — hand-edit it to change what "Open terminal here" launches:
+`terminal` (`None` by default, `Settings::TerminalConfig { command, args }`) is what "Open
+terminal here" launches. Set it on the Settings window's "Terminal" page, or by hand:
 ```json
 "terminal": {
   "command": "/Applications/Alacritty.app/Contents/MacOS/alacritty",
@@ -212,15 +282,15 @@ still resolve too (that folder's own parent/name/name-without-extension), for so
 — left empty (or omitted), `command` is run with no arguments at all, not a default; a config
 that leaves out `{path}` opens somewhere unexpected rather than erroring, exactly the class of
 mistake `context-menu.json`'s "forgot `{path}`" notice already warns about for its own entries
-(this one just has nowhere to surface that notice — see the loose end noted in Known gaps).
+(the Settings window's Terminal page shows that warning; a hand edit is still not reported at
+startup — see the loose end noted in Known gaps).
 Most CLI-driven terminals (Alacritty, kitty, ...) need `["--working-directory", "{path}"]`
 spelled out explicitly to actually open in the given folder; some want a different flag or
-`{path}` somewhere other than last (as above). `ExploreApp` never edits this itself;
-`current_settings()` just carries
-`self.saved.terminal` forward unchanged on every save so a hand-edited value survives (the same
-reason `pinned`/`favorite_order` are zeroed rather than round-tripped — don't let a live-state
-rebuild silently clobber a manually-set field). Takes effect after a restart, same as
-`context-menu.json`'s entries take effect on the next right-click. Threaded through
+`{path}` somewhere other than last (as above). `ExploreApp` holds the value
+in its own `terminal` field (loaded from the file, replaced only by the Settings window's Apply)
+and `current_settings()` writes that field back on every save, so a hand-edited value survives
+and one set in the window is saved. A hand edit takes effect after a restart; one made in the
+Settings window takes effect at once. Threaded through
 `Platform::open_terminal(dir, app, args)` (`args` already resolved via `TerminalConfig::argv`,
 ignored when `app` is `None`): Linux tries `app`+`args` before its auto-detected candidates
 (which still use their own hardcoded `--working-directory=`), Windows runs `app` with `args` and
@@ -468,13 +538,12 @@ you need to re-check it without a Windows/Linux machine either:
   no thumbnails on Linux (the icon view shows the icon instead) and no system UI font
   discovery there either; Quick Look has no equivalent on either OS (the menu entry and shortcut
   are hidden there via `Platform::supports_quick_look()` rather than shown and failing).
-- No in-app settings screen and no key remapping (the keymap is in `keys.rs`).
-- `settings.json`'s `terminal` has no equivalent of `context-menu.json`'s "forgot `{path}`"
-  notice: `Settings::load` is silent by design (a hand-edited or outdated file just keeps
-  whatever it can, never blocks startup), so a `terminal.args` that never mentions `{path}`
-  fails quietly (opens in the wrong folder) rather than being reported. `ContextMenuFile`
-  already solves exactly this for `context-menu.json`; `settings.json` would need the same
-  kind of problem-reporting path wired into `ExploreApp::open` if this turns out to matter.
+- The Settings window covers the right-click entries and the terminal: view/sort defaults and
+  key remapping (the keymap is in `keys.rs`) have no UI. It has no entry in macOS's own app menu
+  either.
+- A hand-edited `settings.json` `terminal` whose `args` never mention `{path}` still isn't
+  reported at startup (`Settings::load` is silent by design); it opens in the wrong folder. The
+  Settings window's Terminal page does warn about it, for a value seen or set there.
 - No redo; no rubber-band selection; no file-promise drops (Photos/Mail); no "select the folder
   you came from" after Up/Back.
 - Middle-click opens new tabs from list rows and the sidebar, not from breadcrumbs.

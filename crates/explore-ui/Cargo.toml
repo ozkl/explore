@@ -14,4 +14,5 @@ explore-platform.workspace = true
 
 [dev-dependencies]
 raw-window-handle.workspace = true
+serde_json.workspace = true
 tempfile = "3"

@@ -28,6 +28,7 @@ use crate::navtree::{NavCtx, NavOutput, NavTree};
 use crate::preview::PreviewPane;
 use crate::properties::PropertiesWindow;
 use crate::search_box::SearchBox;
+use crate::settings_window::{self, SettingsWindow};
 use crate::shortcut_label::sc;
 use crate::subdirs::SubdirCache;
 use crate::tabs::{self, Tab, TabAction, TabSlot};
@@ -69,13 +70,21 @@ pub struct ExploreApp {
     next_menu: Option<MenuState>,
     /// The user's own right-click entries (`context-menu.json`), and what runs them.
     context_menu: ContextMenuFile,
+    /// Where `context-menu.json` is, for the Settings window to edit. `None` when the app
+    /// has no config folder (tests, embedding).
+    context_menu_path: Option<PathBuf>,
     commands: CommandRunner,
     properties: Vec<PropertiesWindow>,
+    settings: Option<SettingsWindow>,
     quick_look: Option<QuickLookHandle>,
     preview: PreviewPane,
     view: ViewMode,
     preview_open: bool,
     sidebar_width: f32,
+
+    /// The custom "Open terminal here" command; `None` is the platform's own terminal.
+    /// Changed from the Settings window, and saved with the rest.
+    terminal: Option<explore_core::settings::TerminalConfig>,
 
     settings_path: Option<PathBuf>,
     saved: Settings,
@@ -136,7 +145,8 @@ impl ExploreApp {
         persist: bool,
     ) -> Self {
         let dir = platform.config_dir();
-        let (context_menu, warning) = ContextMenuFile::load(dir.join("context-menu.json"));
+        let context_menu_path = dir.join("context-menu.json");
+        let (context_menu, warning) = ContextMenuFile::load(context_menu_path.clone());
         let mut app = Self::build(
             platform,
             ctx,
@@ -145,6 +155,9 @@ impl ExploreApp {
             persist.then(|| dir.join("settings.json")),
         );
         app.context_menu = context_menu;
+        // Every window may edit the right-click entries, extra ones too: unlike the session
+        // in settings.json, that file is only written when the user presses Save.
+        app.context_menu_path = Some(context_menu_path);
         if let Some(warning) = warning {
             app.actions.fail(warning);
         }
@@ -238,13 +251,16 @@ impl ExploreApp {
             menu: None,
             next_menu: None,
             context_menu: ContextMenuFile::default(),
+            context_menu_path: None,
             commands: CommandRunner::new(platform.clone(), repaint.clone()),
             properties: Vec::new(),
+            settings: None,
             quick_look: None,
             preview: PreviewPane::default(),
             view: settings.view,
             preview_open: settings.preview_pane,
             sidebar_width: settings.sidebar_width,
+            terminal: settings.terminal.clone(),
             saved: Settings {
                 pinned: Vec::new(),
                 favorite_order: Vec::new(),
@@ -259,10 +275,10 @@ impl ExploreApp {
 
     // ----- settings -----------------------------------------------------------------
 
-    /// The app and args for "Open terminal here" in `dir`, from `self.saved.terminal`
+    /// The app and args for "Open terminal here" in `dir`, from `self.terminal`
     /// (`None` when the platform's own default terminal should be used instead).
     fn terminal_command(&self, dir: &Path) -> (Option<&str>, Vec<String>) {
-        match &self.saved.terminal {
+        match &self.terminal {
             Some(t) => (Some(t.command.as_str()), t.argv(dir)),
             None => (None, Vec::new()),
         }
@@ -289,9 +305,7 @@ impl ExploreApp {
                 .collect(),
             active_tab: self.active,
             favorites: Some(self.favorites.clone()),
-            // No in-app UI changes this; it just carries forward whatever was loaded (or
-            // hand-edited into settings.json) so saving never wipes it out.
-            terminal: self.saved.terminal.clone(),
+            terminal: self.terminal.clone(),
             pinned: Vec::new(),
             favorite_order: Vec::new(),
         }
@@ -362,6 +376,8 @@ impl ExploreApp {
         if dir != self.synced_dir {
             self.synced_dir = dir.to_path_buf();
             self.rename = None;
+            // A path being typed belonged to the folder (or tab) we just left.
+            self.address.stop_editing();
             self.tree.reveal(&self.synced_dir, &mut self.subdirs);
             self.tree.dismiss_highlight();
         } else if listing_changed {
@@ -466,7 +482,11 @@ impl ExploreApp {
 
     fn read_keys(&mut self, ctx: &egui::Context) -> Keys {
         let blocked = self.actions.is_blocking();
-        let list = !ctx.egui_wants_keyboard_input() && self.rename.is_none() && !blocked;
+        // While the Settings window is the one being used, keys like Delete aren't for the
+        // file list behind it.
+        let in_settings = self.settings.as_ref().is_some_and(|s| s.has_keyboard());
+        let list =
+            !ctx.egui_wants_keyboard_input() && self.rename.is_none() && !blocked && !in_settings;
         keys::read(
             ctx,
             &keys::Context {
@@ -484,8 +504,16 @@ impl ExploreApp {
         if k.new_tab {
             self.new_tab(self.browser.dir().to_path_buf());
         }
+        if k.settings {
+            self.toggle_settings();
+        }
         if k.close_tab {
-            self.close_tab(ctx, self.active);
+            // ⌘W closes the Settings window when that is what's being used.
+            if self.settings.as_ref().is_some_and(|s| s.has_keyboard()) {
+                self.close_settings();
+            } else {
+                self.close_tab(ctx, self.active);
+            }
         }
         if k.cycle_tab != 0 {
             self.cycle_tab(k.cycle_tab);
@@ -674,6 +702,25 @@ impl ExploreApp {
         match PropertiesWindow::new(&*self.platform, path, self.repaint.clone()) {
             Ok(w) => self.properties.push(w),
             Err(e) => self.actions.fail(format!("Couldn't read properties: {e}")),
+        }
+    }
+
+    fn toggle_settings(&mut self) {
+        if self.settings.is_some() {
+            self.close_settings();
+        } else {
+            self.settings = Some(SettingsWindow::new(
+                self.context_menu_path.clone(),
+                self.terminal.clone(),
+                self.settings_path.is_some(),
+            ));
+        }
+    }
+
+    /// Close the Settings window, unless it has unsaved changes (then it asks).
+    fn close_settings(&mut self) {
+        if self.settings.as_mut().is_some_and(|s| s.request_close()) {
+            self.settings = None;
         }
     }
 
@@ -1178,6 +1225,14 @@ impl ExploreApp {
             }
             ui.checkbox(&mut self.preview_open, "Preview")
                 .on_hover_text(sc("⌥P", "Alt+P"));
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Settings").selected(self.settings.is_some()))
+                .on_hover_text(settings_window::shortcut())
+                .clicked()
+            {
+                self.toggle_settings();
+            }
         });
     }
 
@@ -1302,6 +1357,7 @@ impl eframe::App for ExploreApp {
                 show_hidden: self.browser.show_hidden(),
                 sort: self.browser.sort(),
                 sidebar_width: self.sidebar_width,
+                terminal: self.terminal.clone(),
                 ..now
             };
             self.write_settings(last);
@@ -1427,6 +1483,15 @@ impl ExploreApp {
         self.show_menu(&ctx);
         self.properties
             .retain_mut(|w| w.show(&ctx, &mut self.icons));
+        if let Some(settings) = &mut self.settings {
+            let shown = settings.show(&ctx, &*self.platform, &self.places.home);
+            if let Some(terminal) = shown.terminal {
+                self.terminal = terminal; // `persist` writes it, in the window that saves
+            }
+            if !shown.open {
+                self.settings = None;
+            }
+        }
         dialogs::show(&ctx, &mut self.actions);
     }
 }
@@ -2309,6 +2374,25 @@ mod tests {
             "the active flag follows the selected tab"
         );
         assert_eq!(titles[1].0, "d");
+    }
+
+    #[test]
+    fn switching_tabs_while_the_address_is_being_edited_shows_the_new_tabs_address() {
+        let (mut app, ctx, dir) = app_on_files();
+        app.new_tab(dir.path().join("d"));
+        settle(&mut app, &ctx);
+        app.address.start_editing(&dir.path().join("d"));
+        frames(&mut app, &ctx, 3);
+        assert!(app.address.is_editing());
+
+        app.select_tab(0);
+        frames(&mut app, &ctx, 3);
+        assert_eq!(app.browser.dir(), dir.path());
+        assert!(
+            !app.address.is_editing(),
+            "the bar still shows the other tab's path: {:?}",
+            app.address.text()
+        );
     }
 
     #[test]
@@ -5799,5 +5883,617 @@ mod tests {
             (idle[0].x - idle[1].x).abs() < 0.01 && (idle[0].x - idle[2].x).abs() < 0.01,
             "entries are not aligned: {idle:?}"
         );
+    }
+
+    // ----- the Settings window ------------------------------------------------------
+
+    use crate::settings_window::FieldKey;
+    use explore_core::context_menu_edit::{Row, Target as EntryTarget};
+
+    /// An app on `a.txt`, `b.txt` and `d/` whose config folder is a temp dir of its own, so
+    /// `context-menu.json` can be read and written. `persist` is whether it is the first window.
+    fn app_with_config(
+        persist: bool,
+    ) -> (
+        ExploreApp,
+        egui::Context,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        app_with_config_and(Settings::default(), persist)
+    }
+
+    /// [`app_with_config`], starting from `settings`.
+    fn app_with_config_and(
+        settings: Settings,
+        persist: bool,
+    ) -> (
+        ExploreApp,
+        egui::Context,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        *platform.config.lock().unwrap() = Some(config.path().to_path_buf());
+        let ctx = egui::Context::default();
+        let mut app = ExploreApp::open(
+            platform,
+            ctx.clone(),
+            Some(dir.path().to_path_buf()),
+            settings,
+            persist,
+        );
+        settle(&mut app, &ctx);
+        (app, ctx, dir, config)
+    }
+
+    fn texts_in(shape: &egui::Shape, label: &str, found: &mut Vec<egui::Pos2>) {
+        match shape {
+            egui::Shape::Vec(list) => list.iter().for_each(|s| texts_in(s, label, found)),
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                found.push(text.pos + text.galley.size() / 2.0);
+            }
+            _ => {}
+        }
+    }
+
+    /// Where `label` is painted this frame (the centre of each piece of text that is exactly
+    /// `label`), in paint order: what is underneath comes first.
+    fn find_text(app: &mut ExploreApp, ctx: &egui::Context, label: &str) -> Vec<egui::Pos2> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
+            ..RawInput::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.draw(ui, Some(&FakeWindow)));
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            texts_in(&clipped.shape, label, &mut found);
+        }
+        found
+    }
+
+    /// Click the first thing labelled `label`.
+    fn click_label(app: &mut ExploreApp, ctx: &egui::Context, label: &str) {
+        let pos = *find_text(app, ctx, label)
+            .first()
+            .unwrap_or_else(|| panic!("nothing on screen says {label:?}"));
+        click_at(app, ctx, pos);
+        frame(app, ctx);
+    }
+
+    fn type_text(app: &mut ExploreApp, ctx: &egui::Context, text: &str) {
+        frame_with(
+            app,
+            ctx,
+            RawInput {
+                events: vec![Event::Text(text.into())],
+                ..RawInput::default()
+            },
+        );
+    }
+
+    /// Click into one of the entry's text fields (found by its real rectangle).
+    fn click_field(app: &mut ExploreApp, ctx: &egui::Context, key: FieldKey) {
+        let id = app.settings.as_mut().unwrap().editor().field_id(key);
+        let rect = ctx.read_response(id).expect("the field is drawn").rect;
+        click_at(app, ctx, rect.center());
+        frame(app, ctx);
+    }
+
+    fn open_settings(app: &mut ExploreApp, ctx: &egui::Context) {
+        frame_with(
+            app,
+            ctx,
+            RawInput {
+                events: vec![key(Key::Comma, CMD)],
+                modifiers: CMD,
+                ..RawInput::default()
+            },
+        );
+        frames(app, ctx, 2);
+        assert!(app.settings.is_some(), "⌘, opens the Settings window");
+    }
+
+    fn entry_rows(app: &mut ExploreApp) -> Vec<explore_core::context_menu_edit::Entry> {
+        let rows = app.settings.as_mut().unwrap().editor().rows().to_vec();
+        rows.into_iter()
+            .filter_map(|r| match r {
+                Row::Entry(e) => Some(e),
+                Row::Unreadable(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn settings_open_from_the_shortcut_and_the_button_and_close_again() {
+        let (mut app, ctx, _dir, _config) = app_with_config(true);
+        assert!(app.settings.is_none());
+        open_settings(&mut app, &ctx);
+        assert!(
+            !find_text(&mut app, &ctx, "Add entry").is_empty(),
+            "the window shows the right-click menu section"
+        );
+        // ⌘, again closes it: nothing is unsaved.
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![key(Key::Comma, CMD)],
+                modifiers: CMD,
+                ..RawInput::default()
+            },
+        );
+        assert!(app.settings.is_none());
+
+        // The command bar's button does the same.
+        click_label(&mut app, &ctx, "Settings");
+        assert!(app.settings.is_some());
+    }
+
+    #[test]
+    fn an_entry_added_from_an_example_is_saved_and_offered_on_the_next_right_click() {
+        let (mut app, ctx, dir, config) = app_with_config(true);
+        let file = config.path().join("context-menu.json");
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Add entry");
+        click_label(&mut app, &ctx, "Zip folder");
+        let rows = entry_rows(&mut app);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].name.as_str(), &rows[0].target),
+            ("Zip folder", &EntryTarget::Folder)
+        );
+        assert!(!file.exists(), "nothing is written until Save");
+        assert!(!find_text(&mut app, &ctx, "Unsaved changes").is_empty());
+
+        click_label(&mut app, &ctx, "Save");
+        let (menu, problems) = ContextMenu::parse(&std::fs::read_to_string(&file).unwrap());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(menu.items_for(&dir.path().join("d"), true).len(), 1);
+        assert!(find_text(&mut app, &ctx, "Unsaved changes").is_empty());
+
+        // The running app picks it up on the next right-click, with no restart.
+        let d = row_of(&app, "d");
+        app.open_menu(
+            &ctx,
+            ContextRequest {
+                row: Some(d),
+                pos: pos2(300.0, 200.0),
+            },
+        );
+        let offered = app
+            .context_menu
+            .menu()
+            .items_for(&dir.path().join("d"), true);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].args, ["-r", "{parent}/{name}.zip", "."]);
+    }
+
+    #[test]
+    fn an_entry_is_filled_in_by_typing_and_the_placeholder_buttons() {
+        let (mut app, ctx, _dir, config) = app_with_config(true);
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Add entry");
+        click_label(&mut app, &ctx, "Empty entry");
+        frames(&mut app, &ctx, 2);
+        // A new entry starts with the cursor in its name.
+        type_text(&mut app, &ctx, "Look at ");
+        // The placeholder goes where the cursor was, though the click took the focus away.
+        let button = find_text(&mut app, &ctx, "{baseName}")[0];
+        click_at(&mut app, &ctx, button);
+        frames(&mut app, &ctx, 2);
+        type_text(&mut app, &ctx, "!");
+        click_field(&mut app, &ctx, FieldKey::Command);
+        type_text(&mut app, &ctx, "open");
+
+        let rows = entry_rows(&mut app);
+        assert_eq!(rows[0].name, "Look at {baseName}!");
+        assert_eq!(rows[0].command, "open");
+        assert_eq!(rows[0].args, ["{path}"], "a new entry starts with {{path}}");
+        assert_eq!(rows[0].target, EntryTarget::AnyFile);
+        // The preview resolves the label for a sample file.
+        assert!(!find_text(&mut app, &ctx, "Look at notes!").is_empty());
+
+        // Offer it on png and jpg only.
+        click_label(&mut app, &ctx, "Files with extension");
+        click_field(&mut app, &ctx, FieldKey::Extensions);
+        type_text(&mut app, &ctx, ".PNG, jpg");
+        assert_eq!(
+            entry_rows(&mut app)[0].target,
+            EntryTarget::Extensions(vec!["png".into(), "jpg".into()])
+        );
+
+        click_label(&mut app, &ctx, "Save");
+        let text = std::fs::read_to_string(config.path().join("context-menu.json")).unwrap();
+        let (menu, problems) = ContextMenu::parse(&text);
+        assert!(problems.is_empty(), "{problems:?}");
+        for name in ["x.png", "x.jpg"] {
+            let items = menu.items_for(Path::new(name), false);
+            assert_eq!(items.len(), 1, "{name}");
+            assert_eq!(items[0].command, "open");
+        }
+        assert!(menu.items_for(Path::new("x.txt"), false).is_empty());
+    }
+
+    #[test]
+    fn an_unfinished_entry_is_flagged() {
+        let (mut app, ctx, _dir, _config) = app_with_config(true);
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Add entry");
+        click_label(&mut app, &ctx, "Empty entry");
+        frames(&mut app, &ctx, 2);
+        let warning = "Give it a name: it isn't shown in the menu without one.";
+        assert!(!find_text(&mut app, &ctx, warning).is_empty());
+        type_text(&mut app, &ctx, "Named");
+        assert!(find_text(&mut app, &ctx, warning).is_empty());
+    }
+
+    #[test]
+    fn deleting_and_reordering_entries_rewrites_the_file_and_keeps_what_it_does_not_know() {
+        let (mut app, ctx, _dir, config) = app_with_config(true);
+        let file = config.path().join("context-menu.json");
+        std::fs::write(
+            &file,
+            r#"{"from_the_future": 7,
+                "folder": [{"name": "First", "command": "one", "args": ["{path}"]},
+                           {"name": "Second", "command": "two", "args": ["{path}"], "icon": "x"},
+                           {"name": "Third", "command": "three", "args": [3]}]}"#,
+        )
+        .unwrap();
+        open_settings(&mut app, &ctx);
+        assert_eq!(entry_rows(&mut app).len(), 2, "the third can't be edited");
+
+        // Move "First" below "Second", then delete it.
+        click_label(&mut app, &ctx, "First");
+        click_label(&mut app, &ctx, "Move down");
+        let names: Vec<String> = entry_rows(&mut app).into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["Second", "First"]);
+        assert_eq!(app.settings.as_mut().unwrap().editor().selected(), Some(1));
+        click_label(&mut app, &ctx, "Delete entry");
+        let names: Vec<String> = entry_rows(&mut app).into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["Second"]);
+
+        // And a copy of "Second".
+        click_label(&mut app, &ctx, "Second");
+        click_label(&mut app, &ctx, "Duplicate");
+        click_label(&mut app, &ctx, "Save");
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(value["from_the_future"], 7, "an unknown key survives");
+        let folder = value["folder"].as_array().unwrap();
+        let names: Vec<&str> = folder.iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Second", "Second copy", "Third"]);
+        assert_eq!(folder[0]["icon"], "x", "so does one inside an entry");
+        assert_eq!(
+            folder[2]["args"][0], 3,
+            "and the entry the editor couldn't show"
+        );
+        assert!(!config.path().join("context-menu.json.bak").exists());
+    }
+
+    #[test]
+    fn closing_with_unsaved_changes_asks_first() {
+        let (mut app, ctx, _dir, config) = app_with_config(true);
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Add entry");
+        click_label(&mut app, &ctx, "Open in VS Code");
+        app.toggle_settings();
+        frames(&mut app, &ctx, 2);
+        assert!(app.settings.is_some(), "still open");
+        click_label(&mut app, &ctx, "Keep editing");
+        assert!(app.settings.is_some());
+
+        app.toggle_settings();
+        frames(&mut app, &ctx, 2);
+        click_label(&mut app, &ctx, "Save and close");
+        assert!(app.settings.is_none());
+        assert!(config.path().join("context-menu.json").exists());
+
+        // Discarding leaves the file as it was.
+        let before = std::fs::read_to_string(config.path().join("context-menu.json")).unwrap();
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Delete entry");
+        app.toggle_settings();
+        frames(&mut app, &ctx, 2);
+        click_label(&mut app, &ctx, "Discard changes");
+        assert!(app.settings.is_none());
+        assert_eq!(
+            std::fs::read_to_string(config.path().join("context-menu.json")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn an_extra_window_can_save_entries_though_it_never_saves_the_session() {
+        let (mut app, ctx, _dir, config) = app_with_config(false);
+        assert!(app.settings_path.is_none());
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Add entry");
+        click_label(&mut app, &ctx, "Open in VS Code");
+        click_label(&mut app, &ctx, "Save");
+        assert!(config.path().join("context-menu.json").exists());
+        assert!(!config.path().join("settings.json").exists());
+    }
+
+    #[test]
+    fn a_save_over_a_change_made_elsewhere_asks_before_overwriting() {
+        let (mut app, ctx, _dir, config) = app_with_config(true);
+        let file = config.path().join("context-menu.json");
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Add entry");
+        click_label(&mut app, &ctx, "Open in VS Code");
+        // Meanwhile another window (or a hand edit) writes the file.
+        let other = r#"{"folder": [{"name": "Theirs", "command": "t", "args": ["{path}"]}]}"#;
+        std::fs::write(&file, other).unwrap();
+
+        click_label(&mut app, &ctx, "Save");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            other,
+            "not overwritten"
+        );
+        click_label(&mut app, &ctx, "Reload it");
+        let names: Vec<String> = entry_rows(&mut app).into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["Theirs"], "the other change is shown, ours is gone");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+    }
+
+    #[test]
+    fn keys_pressed_in_the_settings_window_do_not_reach_the_file_list() {
+        let (mut app, ctx, dir, _config) = app_with_config(true);
+        let a = row_of(&app, "a.txt");
+        app.browser.click(a, false, false);
+        open_settings(&mut app, &ctx);
+        for (k, modifiers) in [
+            (Key::Delete, Modifiers::NONE),
+            (Key::Delete, Modifiers::SHIFT),
+        ] {
+            frame_with(
+                &mut app,
+                &ctx,
+                RawInput {
+                    events: vec![key(k, modifiers)],
+                    modifiers,
+                    ..RawInput::default()
+                },
+            );
+        }
+        settle(&mut app, &ctx);
+        assert!(dir.path().join("a.txt").exists(), "not trashed");
+        assert!(!app.actions.is_blocking(), "and no delete question");
+
+        // ⌘W closes the Settings window, not the tab (which here would close the app).
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![key(Key::W, CMD)],
+                modifiers: CMD,
+                ..RawInput::default()
+            },
+        );
+        assert!(app.settings.is_none());
+        assert_eq!(app.tabs.len(), 1);
+
+        // A click outside the window gives the keyboard back to the list.
+        open_settings(&mut app, &ctx);
+        click_at(&mut app, &ctx, pos2(8.0, 694.0));
+        assert!(!app.settings.as_ref().unwrap().has_keyboard());
+    }
+
+    #[test]
+    fn the_settings_fields_have_the_cut_copy_paste_menu() {
+        let (mut app, ctx, _dir, _config) = app_with_config(true);
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Add entry");
+        click_label(&mut app, &ctx, "Open in VS Code");
+        frames(&mut app, &ctx, 2);
+        let name = app
+            .settings
+            .as_mut()
+            .unwrap()
+            .editor()
+            .field_id(FieldKey::Name);
+        assert!(open_field_menu(&mut app, &ctx, name));
+    }
+
+    // ----- the Settings window's Terminal page --------------------------------------
+
+    fn kitty() -> TerminalConfig {
+        explore_core::settings::terminal_presets()
+            .into_iter()
+            .find(|p| p.title == "kitty")
+            .unwrap()
+            .config
+    }
+
+    #[test]
+    fn a_terminal_chosen_in_settings_is_used_at_once_and_saved() {
+        let (mut app, ctx, dir, config) = app_with_config(true);
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Terminal");
+        assert_eq!(app.terminal, None);
+        click_label(&mut app, &ctx, "Another terminal");
+        click_label(&mut app, &ctx, "kitty");
+        assert_eq!(app.terminal, None, "nothing changes until Apply");
+        assert!(!find_text(&mut app, &ctx, "Not applied yet").is_empty());
+        // The preview shows the command for a sample folder, quoted as a shell would need.
+        let sample = format!(
+            "{} --directory '/home/Projects/My Project'",
+            kitty().command
+        );
+        assert!(!find_text(&mut app, &ctx, &sample).is_empty(), "{sample}");
+
+        click_label(&mut app, &ctx, "Apply");
+        assert_eq!(app.terminal, Some(kitty()));
+        let dir_path = dir.path().to_path_buf();
+        assert_eq!(
+            app.terminal_command(&dir_path),
+            (
+                Some(kitty().command.as_str()),
+                vec!["--directory".to_owned(), dir_path.display().to_string()]
+            )
+        );
+
+        // It is written with the rest of the settings.
+        eframe::App::on_exit(&mut app);
+        let saved = Settings::load(&config.path().join("settings.json"));
+        assert_eq!(saved.terminal, Some(kitty()));
+    }
+
+    #[test]
+    fn the_terminal_shortcut_runs_the_command_typed_in_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let ctx = egui::Context::default();
+        let mut app = ExploreApp::new(
+            platform.clone(),
+            ctx.clone(),
+            Some(dir.path().to_path_buf()),
+        );
+        settle(&mut app, &ctx);
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Terminal");
+        click_label(&mut app, &ctx, "Another terminal");
+        frames(&mut app, &ctx, 2);
+        // Choosing it puts the cursor in the command.
+        type_text(&mut app, &ctx, "myterm");
+        click_label(&mut app, &ctx, "Apply");
+        app.toggle_settings();
+        assert!(app.settings.is_none());
+
+        let modifiers = CMD | Modifiers::ALT;
+        frame_with(
+            &mut app,
+            &ctx,
+            RawInput {
+                events: vec![key(Key::T, modifiers)],
+                modifiers,
+                ..RawInput::default()
+            },
+        );
+        let calls = platform.terminals.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1.as_deref(), Some("myterm"));
+        assert_eq!(
+            calls[0].2,
+            [
+                "--working-directory".to_owned(),
+                dir.path().display().to_string()
+            ],
+            "the arguments a new custom terminal starts with"
+        );
+    }
+
+    #[test]
+    fn a_custom_terminal_without_a_command_cannot_be_applied() {
+        let (mut app, ctx, _dir, _config) = app_with_config(true);
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Terminal");
+        click_label(&mut app, &ctx, "Another terminal");
+        frames(&mut app, &ctx, 2);
+        let no_command = "Add a command, or choose the system's terminal.";
+        assert!(!find_text(&mut app, &ctx, no_command).is_empty());
+        click_label(&mut app, &ctx, "Apply");
+        assert_eq!(app.terminal, None, "Apply is disabled");
+
+        // Taking {path} out of the arguments is flagged too, but allowed.
+        let command = app
+            .settings
+            .as_mut()
+            .unwrap()
+            .terminal_editor()
+            .field_id(FieldKey::Command);
+        let rect = ctx.read_response(command).expect("the field is drawn").rect;
+        click_at(&mut app, &ctx, rect.center());
+        frame(&mut app, &ctx);
+        type_text(&mut app, &ctx, "t");
+        assert!(find_text(&mut app, &ctx, no_command).is_empty());
+        let warning =
+            "No argument uses {path}, so the terminal isn't told which folder to open in.";
+        assert!(find_text(&mut app, &ctx, warning).is_empty());
+        let id = app
+            .settings
+            .as_mut()
+            .unwrap()
+            .terminal_editor()
+            .field_id(FieldKey::Arg(1));
+        let rect = ctx.read_response(id).expect("the field is drawn").rect;
+        // The × at the end of that argument's row.
+        let remove = find_text(&mut app, &ctx, "×")
+            .into_iter()
+            .find(|p| rect.y_range().contains(p.y) && p.x > rect.right())
+            .expect("a remove button beside the argument");
+        click_at(&mut app, &ctx, remove);
+        frame(&mut app, &ctx);
+        assert!(!find_text(&mut app, &ctx, warning).is_empty());
+        click_label(&mut app, &ctx, "Apply");
+        assert_eq!(
+            app.terminal,
+            Some(TerminalConfig {
+                command: "t".into(),
+                args: vec!["--working-directory".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn going_back_to_the_systems_terminal_removes_the_setting() {
+        let settings = Settings {
+            terminal: Some(kitty()),
+            ..Settings::default()
+        };
+        let (mut app, ctx, _dir, config) = app_with_config_and(settings, true);
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Terminal");
+        // The page opens on what is in use.
+        assert!(!find_text(&mut app, &ctx, &kitty().command).is_empty());
+        click_label(&mut app, &ctx, "The system's terminal");
+        assert!(find_text(&mut app, &ctx, &kitty().command).is_empty());
+        click_label(&mut app, &ctx, "Revert");
+        assert!(
+            !find_text(&mut app, &ctx, &kitty().command).is_empty(),
+            "Revert brings the command back"
+        );
+        click_label(&mut app, &ctx, "The system's terminal");
+        click_label(&mut app, &ctx, "Apply");
+        assert_eq!(app.terminal, None);
+        eframe::App::on_exit(&mut app);
+        let text = std::fs::read_to_string(config.path().join("settings.json")).unwrap();
+        assert!(!text.contains("terminal"), "{text}");
+    }
+
+    #[test]
+    fn an_extra_window_applies_a_terminal_to_itself_without_saving_it() {
+        let (mut app, ctx, _dir, config) = app_with_config(false);
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Terminal");
+        click_label(&mut app, &ctx, "Another terminal");
+        click_label(&mut app, &ctx, "Alacritty");
+        click_label(&mut app, &ctx, "Apply");
+        assert!(app.terminal.is_some(), "it works in this window");
+        eframe::App::on_exit(&mut app);
+        assert!(!config.path().join("settings.json").exists());
+    }
+
+    #[test]
+    fn closing_with_an_unapplied_terminal_asks_and_can_apply_it() {
+        let (mut app, ctx, _dir, _config) = app_with_config(true);
+        open_settings(&mut app, &ctx);
+        click_label(&mut app, &ctx, "Terminal");
+        click_label(&mut app, &ctx, "Another terminal");
+        click_label(&mut app, &ctx, "kitty");
+        app.toggle_settings();
+        frames(&mut app, &ctx, 2);
+        assert!(app.settings.is_some(), "still open");
+        click_label(&mut app, &ctx, "Save and close");
+        assert!(app.settings.is_none());
+        assert_eq!(app.terminal, Some(kitty()));
     }
 }

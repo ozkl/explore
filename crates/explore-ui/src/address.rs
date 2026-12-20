@@ -61,6 +61,14 @@ impl AddressBar {
         self.text = dir.display().to_string();
     }
 
+    /// Back to breadcrumbs, dropping whatever was typed. The bar is shared by every tab, so
+    /// text left over from another folder would otherwise stay on screen.
+    pub fn stop_editing(&mut self) {
+        self.editing = false;
+        self.focus_next = false;
+        self.text.clear();
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,

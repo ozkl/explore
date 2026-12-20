@@ -63,7 +63,7 @@ fn volumes(volumes_dir: &Path) -> Vec<Place> {
             }
         }
     }
-    others.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    others.sort_by_key(|a| a.name.to_lowercase());
     let boot = boot.unwrap_or_else(|| Place {
         name: "Macintosh HD".into(),
         path: PathBuf::from("/"),

@@ -18,8 +18,8 @@ pub enum ViewMode {
 }
 
 /// A custom command for "Open terminal here", overriding the platform's own default
-/// (Terminal.app, Windows Terminal, or an auto-detected Linux one). There's no in-app UI for
-/// this: hand-edit `settings.json`.
+/// (Terminal.app, Windows Terminal, or an auto-detected Linux one). Set from the Settings
+/// window's "Terminal" page, or by hand in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalConfig {
     /// A program name (looked up on the login shell's `PATH`) or a path — same convention as
@@ -48,6 +48,89 @@ impl TerminalConfig {
             .map(|a| placeholders.substitute(a))
             .collect()
     }
+
+    /// What's wrong or suspicious about this command, worded for the user.
+    pub fn issues(&self) -> Vec<String> {
+        let mut issues = Vec::new();
+        if self.command.trim().is_empty() {
+            issues.push("Add a command, or choose the system's terminal.".to_owned());
+        }
+        if !self.args.iter().any(|a| a.contains("{path}")) {
+            issues.push(
+                "No argument uses {path}, so the terminal isn't told which folder to open in."
+                    .to_owned(),
+            );
+        }
+        for (i, arg) in self.args.iter().enumerate() {
+            if arg.is_empty() {
+                issues.push(format!(
+                    "Argument {} is blank: it is passed as an empty argument. Remove it unless \
+                     you mean that.",
+                    i + 1
+                ));
+            }
+        }
+        issues
+    }
+
+    /// What would run to open a terminal in `dir`, as you would type it in a shell.
+    pub fn command_line(&self, dir: &Path) -> String {
+        crate::context_menu_edit::command_line(&self.command, &self.argv(dir))
+    }
+}
+
+/// A terminal the Settings window can fill in for you.
+pub struct TerminalPreset {
+    pub title: &'static str,
+    pub config: TerminalConfig,
+}
+
+/// Commands for some common terminals.
+///
+/// On a Mac, Alacritty, kitty and WezTerm are started by the full path of the program inside
+/// the app: an app in /Applications isn't on the `PATH`, and `open -a` can't open them in a
+/// given folder. Ghostty and iTerm are the other way round: they have no command that starts
+/// them in a folder (Ghostty's own help says to use `open`), but both declare that they open
+/// folders, so `open -a` with the folder works, in the running app rather than a second copy.
+pub fn terminal_presets() -> Vec<TerminalPreset> {
+    let mac = cfg!(target_os = "macos");
+    let preset = |title, command: &str, args: &[&str]| TerminalPreset {
+        title,
+        config: TerminalConfig {
+            command: command.to_owned(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        },
+    };
+    // The program for a terminal that takes its folder as a flag: inside the app on a Mac.
+    let program = |app: &str, name: &str| match mac {
+        true => format!("/Applications/{app}.app/Contents/MacOS/{name}"),
+        false => name.to_owned(),
+    };
+    let mut list = vec![
+        preset(
+            "Alacritty",
+            &program("Alacritty", "alacritty"),
+            &["--working-directory", "{path}"],
+        ),
+        match mac {
+            true => preset("Ghostty", "open", &["-a", "Ghostty", "{path}"]),
+            false => preset("Ghostty", "ghostty", &["--working-directory={path}"]),
+        },
+    ];
+    if mac {
+        list.push(preset("iTerm", "open", &["-a", "iTerm", "{path}"]));
+    }
+    list.push(preset(
+        "kitty",
+        &program("kitty", "kitty"),
+        &["--directory", "{path}"],
+    ));
+    list.push(preset(
+        "WezTerm",
+        &program("WezTerm", "wezterm"),
+        &["start", "--cwd", "{path}"],
+    ));
+    list
 }
 
 /// Every field has a default, so a settings file from an older or newer version (or a
@@ -246,6 +329,38 @@ mod tests {
             terminal.argv(Path::new("/tmp/stuff")),
             ["-e", "cd", "/tmp/stuff"]
         );
+    }
+
+    #[test]
+    fn a_terminal_command_that_forgets_the_folder_is_flagged() {
+        let mut terminal = TerminalConfig {
+            command: " ".into(),
+            args: vec!["-e".into(), String::new()],
+        };
+        let issues = terminal.issues();
+        assert_eq!(issues.len(), 3, "{issues:#?}");
+        assert!(issues[0].contains("command") && issues[1].contains("{path}"));
+        assert!(issues[2].contains("Argument 2"));
+
+        terminal.command = "kitty".into();
+        terminal.args = vec!["--directory".into(), "{path}".into()];
+        assert!(terminal.issues().is_empty());
+        assert_eq!(
+            terminal.command_line(Path::new("/tmp/My Project")),
+            "kitty --directory '/tmp/My Project'"
+        );
+    }
+
+    #[test]
+    fn every_terminal_preset_is_a_complete_command() {
+        for preset in terminal_presets() {
+            assert!(
+                preset.config.issues().is_empty(),
+                "{}: {:?}",
+                preset.title,
+                preset.config.issues()
+            );
+        }
     }
 
     #[test]

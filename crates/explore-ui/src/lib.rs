@@ -24,6 +24,7 @@ mod navtree;
 mod preview;
 mod properties;
 mod search_box;
+mod settings_window;
 mod shortcut_label;
 mod subdirs;
 mod tabs;

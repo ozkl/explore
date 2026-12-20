@@ -108,7 +108,7 @@ impl ExtraItem {
     }
 
     /// Whether any argument mentions `{path}`, `{parent}`, `{name}` or `{baseName}`.
-    fn references_item(&self) -> bool {
+    pub(crate) fn references_item(&self) -> bool {
         self.args.iter().any(|a| {
             a.contains(PATH_PLACEHOLDER)
                 || a.contains(PARENT_PLACEHOLDER)
